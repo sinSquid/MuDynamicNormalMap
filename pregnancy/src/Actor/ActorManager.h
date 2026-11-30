@@ -72,6 +72,8 @@ namespace PNS {
 
         // Called periodically by the polling task
         void PollUpdate();
+        // Advance a scheduled cycle on every active game frame.
+        void TickPoll();
 
         // Get or create state for an actor
         ActorState& GetOrCreateState(RE::Actor* actor);
@@ -82,6 +84,11 @@ namespace PNS {
 
     private:
         ActorManager() = default;
+        void BeginPoll(bool force);
+        std::vector<RE::ActorHandle> pollActors_;
+        std::vector<RE::FormID> pollCleanup_;
+        std::size_t pollActorCursor_ = 0, pollCleanupCursor_ = 0;
+        bool pollActive_ = false, pollForce_ = false, pollForceAgain_ = false;
         // Called with mutex_ held; the queue never invokes the callback inline.
         void QueueRestore(RE::FormID id, ActorState& state);
         void RunRestore(RE::FormID id, std::uint64_t session, std::uint64_t request);

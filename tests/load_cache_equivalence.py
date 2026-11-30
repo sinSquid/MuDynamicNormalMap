@@ -2,6 +2,8 @@
 Usage: python tests/load_cache_equivalence.py OUTPUT.cpp [BASE_REVISION]
 Then compile OUTPUT.cpp with a C++20 compiler and run it. Game/D3D services are
 stubbed; both implementations share identical deterministic cache responses.
+The historical reference is explicitly given the new content-hash tie policy;
+this test still isolates lookup/hash/cache changes from that intentional ordering change.
 """
 from pathlib import Path
 import subprocess
@@ -17,6 +19,13 @@ def body(source, name):
     end = source.index("bool ObjectNormalMapUpdater::CreateGeometryResourceData", start)
     extracted = source[start:end].replace("ObjectNormalMapUpdater::GeometryIndex", "GeometryIndex", 1)
     extracted = extracted.replace("ObjectNormalMapUpdater::LoadCacheResource", name, 1)
+    if name == "Baseline":
+        extracted = extracted.replace(
+            "return aIt->objInfo.vertexCount() > bIt->objInfo.vertexCount();",
+            "return BeforeTextureMerge(aIt->objInfo.vertexCount(), aIt->hash, bIt->objInfo.vertexCount(), bIt->hash);")
+        extracted = extracted.replace(
+            "return geometryByIdentity.at(a.first)->objInfo.vertexCount() >\n                geometryByIdentity.at(b.first)->objInfo.vertexCount();",
+            "return BeforeTextureMerge(geometryByIdentity.at(a.first)->objInfo.vertexCount(), geometryByIdentity.at(a.first)->hash, geometryByIdentity.at(b.first)->objInfo.vertexCount(), geometryByIdentity.at(b.first)->hash);")
     # Signature construction is tested separately. Preserve the same deterministic
     # hash service for old two-argument and new batch-signature call sites.
     return extracted.replace("const std::string& generationSignature)",
@@ -174,9 +183,39 @@ int main() {
         populatedResults += ra.size() > initial.size();
         totalCalls += calls.size();
     }
-    std::cout << "PASS: 12000 complete-body differential cases; result-producing cases="
+    // Equal-size components must select the same cached representative regardless
+    // of the incoming scene traversal order, matching the canonical merge order.
+    UpdateTextureSet setting{0, "mesh", "shared", "source", "detail"};
+    auto canonical = std::make_shared<GeometryData>();
+    std::vector<std::uint64_t> components;
+    for (unsigned i = 0; i < 3; ++i) {
+        canonical->geometries.push_back({&objects[i], {100}, 10 + i});
+        components.push_back(GetHash(setting, 10 + i));
+    }
+    std::sort(components.begin(), components.end());
+    store.cache.clear();
+    for (auto hash : components) {
+        auto resource = std::make_shared<TextureResource>();
+        resource->componentHashes = components;
+        store.cache.emplace(hash, resource);
+    }
+    std::array<unsigned,3> permutation{0,1,2};
+    do {
+        auto data = std::make_shared<GeometryData>(*canonical);
+        UpdateSet updates;
+        for (auto i : permutation) updates.push_back({&objects[i], setting});
+        UpdateResult results;ResourceDatas resources;MergedTextureGeometries merged;
+        store.calls.clear();
+        Optimized(7, data, updates, merged, resources, results);
+        Check(updates.empty() && results.size() == 3, "cache permutation completeness", 12000);
+        Check(store.calls.front() == components.front(), "cache representative depends on input order", 12000);
+        for (const auto& result : results)
+            Check(result.texture == store.cache.at(components.front()), "cache alias representative differs", 12000);
+    } while (std::next_permutation(permutation.begin(), permutation.end()));
+    std::cout << "PASS: 12000 complete-body differential cases plus equal-size cache permutations; result-producing cases="
               << populatedResults << "; cache lookups=" << totalCalls << '\n';
 }
 """
-Path(sys.argv[1]).write_text(prefix + body(old, "Baseline") + body(new, "Optimized") + suffix, encoding="utf-8")
+order = (root / "include/TextureMergeOrder.h").read_text(encoding="utf-8-sig")
+Path(sys.argv[1]).write_text(order + "\nusing Mus::BeforeTextureMerge;\n" + prefix + body(old, "Baseline") + body(new, "Optimized") + suffix, encoding="utf-8")
 print(f"Generated differential harness against {baseline}")

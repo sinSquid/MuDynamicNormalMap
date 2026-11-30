@@ -149,6 +149,14 @@ namespace Mus {
 
 		typedef std::map<RE::FormID, bSlotbit> UpdateSlotQueue;
         UpdateSlotQueue updateSlotQueue;
+        struct PendingBufferGroups {
+            std::uintptr_t root;
+            RE::FormID race;
+            std::unordered_set<std::string> names;
+        };
+        // Automatic retries target only groups not already submitted. Fresh
+        // requests invalidate this filter, under updateSlotQueueLock.
+        std::unordered_map<RE::FormID, PendingBufferGroups> pendingBufferGroups;
         std::optional<RE::FormID> priorityQueuedActor;
         bool prioritizeQueueNextFrame = true;
         mutable std::mutex updateSlotQueueLock;

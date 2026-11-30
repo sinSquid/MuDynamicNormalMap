@@ -2,12 +2,21 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <mutex>
 
 namespace Mus {
     // One ordered pass may span frames. New high IDs cannot extend an active
     // pass indefinitely; insertions behind the cursor are visited next pass.
     class VertexDetectionCycle {
     public:
+        template <class Registry, class Mutex, class Visitor>
+        bool VisitNext(Registry& registry, Mutex& mutex, Visitor&& visitor) {
+            std::lock_guard lock(mutex);
+            auto it = TakeNext(registry);
+            if (it == registry.end()) return false;
+            if (!visitor(it->first, it->second)) registry.erase(it);
+            return true;
+        }
         bool Active() const { return active; }
         void Reset() { active = false; cursor.reset(); }
         template <class Registry>

@@ -41,6 +41,7 @@ namespace Mus{
         bool stoppingMemoryCleanup = false; // Frame/quit/destruction thread only.
         static std::uint64_t EstimateDiskWriteBytes(const TextureResourcePtr& resource);
         std::mutex diskLifecycleLock;
+        std::atomic<std::uint64_t> diskGeneration{0}; // Invalidates preparation across clear/init.
         DiskWriteQueue<TextureResourcePtr> diskWriter;
 		const std::string diskCacheExtension = ".mdncache";
 		std::clock_t lastTickTime = 0;

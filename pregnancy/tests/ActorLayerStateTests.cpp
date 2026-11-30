@@ -1,5 +1,5 @@
 #include <cstdint>
-namespace RE { using FormID = std::uint32_t; class Actor; }
+namespace RE { using FormID = std::uint32_t; class Actor; struct ActorHandle {}; }
 #include "Actor/ActorManager.h"
 #include <cstdlib>
 #include <iostream>

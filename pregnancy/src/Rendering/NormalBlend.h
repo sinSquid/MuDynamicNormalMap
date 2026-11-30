@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace PNS::Rendering {
@@ -58,11 +59,9 @@ namespace PNS::Rendering {
         const std::string& Error() const { return error_; }
     private:
         bool Check(HRESULT result, const char* operation);
+        struct DeviceResources;
+        std::shared_ptr<DeviceResources> resources_;
         ComPtr<ID3D11Device> device_;
-        ComPtr<ID3D11DeviceContext> deferred_;
-        ComPtr<ID3D11ComputeShader> shader_;
-        ComPtr<ID3D11Buffer> constants_;
-        ComPtr<ID3D11SamplerState> sampler_;
         ComPtr<ID3D11Texture2D> output_;
         ComPtr<ID3D11ShaderResourceView> view_, mask_;
         ComPtr<ID3D11UnorderedAccessView> uav_;

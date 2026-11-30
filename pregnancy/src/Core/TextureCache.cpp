@@ -11,21 +11,31 @@ namespace PNS {
         textures_.clear();
         raceRedirects_.clear();
         raceInfo_.clear();
+        targets_.clear();
 
         // Base path: Data/textures/PNS/
         auto dataDir = fs::path("Data") / Config::GetSingleton().GetBaseDirectory();
 
-        if (!fs::exists(dataDir)) {
-            logger::error("TextureCache: Base directory not found: {}", dataDir.string());
+        std::error_code error;
+        if (!fs::is_directory(dataDir, error)) {
+            logger::error("TextureCache: Base directory unavailable: {} ({})", dataDir.string(),
+                error ? error.message() : "not a directory");
             return;
         }
 
         logger::debug("TextureCache: Scanning {}", dataDir.string());
 
-        for (const auto& entry : fs::directory_iterator(dataDir)) {
-            if (!entry.is_directory()) continue;
-            ScanRaceDirectory(dataDir, entry.path().filename().string());
+        fs::directory_iterator entry(dataDir, fs::directory_options::skip_permission_denied, error), end;
+        for (; !error && entry != end; entry.increment(error)) {
+            std::error_code statusError;
+            if (!entry->is_directory(statusError)) continue;
+            try { ScanRaceDirectory(dataDir, entry->path().filename().string()); }
+            catch (const fs::filesystem_error& failure) {
+                logger::warn("TextureCache: Skipping unreadable race directory: {}", failure.what());
+            }
         }
+        if (error) logger::warn("TextureCache: Directory enumeration stopped: {}", error.message());
+        BuildTargetIndex();
 
         logger::debug("TextureCache: Scan complete. {} textures cached across {} race dirs",
                      textures_.size(), raceInfo_.size());
@@ -238,23 +248,35 @@ namespace PNS {
         return static_cast<int>(scaled) + 1;
     }
 
+    void TextureCache::BuildTargetIndex() {
+        for (const auto& [key, path] : textures_)
+            if (key.sbmLevel == 0 && key.partition > 0)
+                targets_[key.raceDir][key.isFemale].push_back({key.weightIndex, key.partition, path});
+        for (auto& [race, genders] : targets_) for (auto& entries : genders) {
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.weight < b.weight || (a.weight == b.weight && a.partition > b.partition);
+            });
+            entries.erase(std::unique(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.weight == b.weight;
+            }), entries.end());
+        }
+    }
+
     std::string TextureCache::GetPregnancyTarget(const std::string& raceDir, bool isFemale, float actorWeight) const {
         std::shared_lock lock(mutex_);
         auto lookup = [&](const std::string& directory) {
-            int maxWeight = 0;
-            for (const auto& [key,path] : textures_) if (CaseInsensitiveEqual{}(key.raceDir,directory) && key.isFemale == isFemale && key.sbmLevel == 0)
-                maxWeight = std::max(maxWeight,key.weightIndex);
-            const int wanted = ComputeWeightIndex(actorWeight,maxWeight);
-            const TextureKey* best = nullptr; const std::string* result = nullptr;
-            for (const auto& [key,path] : textures_) {
-                if (!CaseInsensitiveEqual{}(key.raceDir,directory) || key.isFemale != isFemale || key.sbmLevel != 0 || key.partition <= 0) continue;
-                if (!best || std::abs(key.weightIndex-wanted) < std::abs(best->weightIndex-wanted) ||
-                    (std::abs(key.weightIndex-wanted) == std::abs(best->weightIndex-wanted) &&
-                        (key.weightIndex < best->weightIndex || (key.weightIndex == best->weightIndex && key.partition > best->partition)))) {
-                    best = &key; result = &path;
-                }
+            const auto found = targets_.find(directory);
+            if (found == targets_.end() || found->second[isFemale].empty()) return std::string{};
+            const auto& entries = found->second[isFemale];
+            const int wanted = ComputeWeightIndex(actorWeight, entries.back().weight);
+            auto upper = std::lower_bound(entries.begin(), entries.end(), wanted,
+                [](const auto& entry, int weight) { return entry.weight < weight; });
+            if (upper == entries.end()) return entries.back().path;
+            if (upper != entries.begin()) {
+                const auto lower = std::prev(upper);
+                if (wanted - lower->weight <= upper->weight - wanted) return lower->path;
             }
-            return result ? *result : std::string{};
+            return upper->path;
         };
         auto result = lookup(raceDir);
         if (result.empty()) result = lookup("_Default");

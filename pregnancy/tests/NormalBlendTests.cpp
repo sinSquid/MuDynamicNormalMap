@@ -4,6 +4,7 @@
 #include <limits>
 #include <stdexcept>
 #include <cstring>
+#include <thread>
 using namespace PNS::Rendering;
 namespace {
     void Require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -136,6 +137,22 @@ namespace {
         auto smooth=Read(device.Get(),context.Get(),procedural.Texture());Require(smooth[index]<200 && smooth[index+2]>220,"procedural detail smoothing");
         Require(smooth[index+3]==91,"procedural mode retains skin specularity");
         Require(Read(device.Get(),context.Get(),blend.Texture())==muPixels,"independent actors have independent outputs");
+        bool firstOK=false, secondOK=false;
+        std::thread first([&]{firstOK=blend.Render(context.Get(),mu.view.Get(),target.view.Get(),{0,1,0.01f,true},base.view.Get());});
+        std::thread second([&]{secondOK=npc.Render(context.Get(),mu.view.Get(),target.view.Get(),{1,1,0.01f,true},base.view.Get());});
+        first.join();second.join();
+        Require(firstOK && secondOK,"shared recording resources serialize concurrent blends");
+        Require(Read(device.Get(),context.Get(),blend.Texture())==muPixels,"shared resources do not overwrite another output");
+        ComPtr<ID3D11Device> anotherDevice;
+        ComPtr<ID3D11DeviceContext> anotherContext;
+        HR(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&anotherDevice,nullptr,&anotherContext));
+        auto anotherInput=Upload(anotherDevice.Get(),w,h,muPixels);
+        NormalBlend replacementDevice;
+        Require(replacementDevice.Initialize(anotherDevice.Get()) && replacementDevice.CreateOutput(w,h) &&
+            replacementDevice.SetMask(mask,256),"initialize replacement device resources");
+        Require(replacementDevice.Render(anotherContext.Get(),anotherInput.view.Get(),nullptr,{0}),"replacement device render");
+        Require(blend.Render(context.Get(),mu.view.Get(),nullptr,{0}),"old device lease survives cache replacement");
+        Require(Read(device.Get(),context.Get(),blend.Texture())==muPixels,"old device output remains valid");
     }
 }
 int main() {

@@ -105,6 +105,7 @@ namespace PNS {
         void ScanRaceDirectory(const fs::path& baseDir, const std::string& dirName);
         void ParseTextureFiles(const fs::path& genderDir, const std::string& raceDir,
                                bool isFemale);
+        void BuildTargetIndex();
 
         // race editor ID -> resolved directory name (after Use.txt)
         CIStringMap<std::string> raceRedirects_;
@@ -114,6 +115,9 @@ namespace PNS {
 
         // Full lookup table: key -> texture path (relative to Data/)
         std::unordered_map<TextureKey, std::string, TextureKeyHash, TextureKeyEqual> textures_;
+        struct TargetEntry { int weight, partition; std::string path; };
+        // Sorted weights, retaining only the highest ordinary stage for each.
+        CIStringMap<std::array<std::vector<TargetEntry>, 2>> targets_;
 
         mutable std::shared_mutex mutex_;
     };

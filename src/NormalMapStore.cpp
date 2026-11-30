@@ -83,6 +83,7 @@ namespace Mus {
 	void NormalMapStore::Init()
 	{
         std::lock_guard lifecycle(diskLifecycleLock);
+        diskGeneration.fetch_add(1, std::memory_order_acq_rel);
         diskWriter.PauseAndDiscard();
         struct ResumeWriter { DiskWriteQueue<TextureResourcePtr>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
         std::lock_guard ioLock(diskIOLock);
@@ -177,13 +178,14 @@ namespace Mus {
 
 	void NormalMapStore::CreateDiskCache(std::uint64_t a_hash, TextureResourcePtr a_resource)
 	{
-        std::lock_guard ioLock(diskIOLock);
+        const auto generation = diskGeneration.load(std::memory_order_acquire);
 		if (!a_resource || !ValidateComponents(a_hash, a_resource->componentHashes) ||
             !a_resource->normalmapTexture2D || !a_resource->normalmapShaderResourceView)
 			return;
 
 		auto device = Shader::ShaderManager::GetSingleton().GetDevice();
 		auto context = Shader::ShaderManager::GetSingleton().GetContext();
+        if (!device || !context) return;
 
 		DiskCacheInfo info;
         info.componentHashes = a_resource->componentHashes;
@@ -223,33 +225,13 @@ namespace Mus {
             context->CopyResource(cacheTexture.Get(), a_resource->normalmapTexture2D.Get());
         }
 
-        RemoveDiskCache(a_hash);
-        for (std::int32_t mip = -1; mip < 15; ++mip) {
-            std::error_code ec;
-            if (std::filesystem::exists(GetCacheFileName(a_hash, mip), ec) || ec)
-                return;
-        }
-        struct PendingFiles {
-            NormalMapStore* owner;
-            std::uint64_t hash;
-            std::vector<std::filesystem::path> paths;
-            bool committed = false;
-            ~PendingFiles() {
-                if (!committed) {
-                    for (const auto& path : paths) {
-                        std::error_code ec;
-                        std::filesystem::remove(path, ec);
-                        if (ec) {
-                            owner->AddDiskCacheSize(GetFileSize(path));
-                            std::lock_guard metadata(owner->diskCacheLock);
-                            owner->diskAccessTimes[hash] = std::filesystem::file_time_type::min();
-                        }
-                    }
-                }
-            }
-        } pending{this, a_hash};
-        std::uint64_t writtenBytes = 0;
-        try {
+        struct PreparedMip {
+            std::uint64_t originalSize;
+            std::vector<char> bytes;
+        };
+        std::vector<PreparedMip> prepared;
+        prepared.reserve(info.mipLevels);
+        std::uint64_t decodedBytes = 0;
 		for (UINT mipLevel = 0; mipLevel < desc.MipLevels; mipLevel++) {
 			const UINT height = std::max(desc.Height >> mipLevel, 1u);
 			std::size_t blockHeight = 0;
@@ -282,6 +264,8 @@ namespace Mus {
             const auto byteSize = static_cast<std::uint64_t>(rowPitch) * blockHeight;
             if (byteSize == 0 || byteSize > 512ull * 1024 * 1024)
                 return;
+            decodedBytes += byteSize;
+            if (decodedBytes > 512ull * 1024 * 1024) return;
             buffer.resize(static_cast<std::size_t>(byteSize));
 			for (std::size_t y = 0; y < blockHeight; y++) {
 				memcpy(buffer.data() + y * rowPitch, mg.Get<std::uint8_t>() + y * rowPitch, rowPitch);
@@ -295,6 +279,47 @@ namespace Mus {
 
             if (compressedSize == 0)
                 return;
+            compressed.resize(static_cast<std::size_t>(compressedSize));
+            info.rowPitch.push_back(rowPitch);
+            prepared.push_back({static_cast<std::uint64_t>(buffer.size()), std::move(compressed)});
+        }
+        if (!ValidateDiskCacheInfo(info)) return;
+
+        // GPU readback and compression do not exclude cache readers. Commit
+        // only if no clear/reinitialization invalidated this prepared generation.
+        std::lock_guard ioLock(diskIOLock);
+        if (generation != diskGeneration.load(std::memory_order_acquire) ||
+            !Config::GetSingleton().GetDiskCache()) return;
+        RemoveDiskCache(a_hash);
+        for (std::int32_t mip = -1; mip < 15; ++mip) {
+            std::error_code ec;
+            if (std::filesystem::exists(GetCacheFileName(a_hash, mip), ec) || ec)
+                return;
+        }
+        struct PendingFiles {
+            NormalMapStore* owner;
+            std::uint64_t hash;
+            std::vector<std::filesystem::path> paths;
+            bool committed = false;
+            ~PendingFiles() {
+                if (!committed) {
+                    for (const auto& path : paths) {
+                        std::error_code ec;
+                        std::filesystem::remove(path, ec);
+                        if (ec) {
+                            owner->AddDiskCacheSize(GetFileSize(path));
+                            std::lock_guard metadata(owner->diskCacheLock);
+                            owner->diskAccessTimes[hash] = std::filesystem::file_time_type::min();
+                        }
+                    }
+                }
+            }
+        } pending{this, a_hash};
+        std::uint64_t writtenBytes = 0;
+        try {
+        for (UINT mipLevel = 0; mipLevel < desc.MipLevels; ++mipLevel) {
+            const auto& compressed = prepared[mipLevel].bytes;
+            const std::uint64_t compressedSize = compressed.size();
             std::filesystem::path filePath = GetCacheFileName(a_hash, mipLevel);
             std::filesystem::create_directories(filePath.parent_path());
             pending.paths.push_back(filePath);
@@ -306,12 +331,11 @@ namespace Mus {
 			}
 			ofs.exceptions(std::ios::failbit | std::ios::badbit);
 			try {
-				std::uint64_t origSize = buffer.size();
+                const std::uint64_t origSize = prepared[mipLevel].originalSize;
 				ofs.write(reinterpret_cast<const char*>(&origSize), 8);
 				ofs.write(reinterpret_cast<const char*>(&compressedSize), 8);
 				ofs.write(compressed.data(), compressedSize);
 				ofs.close();
-				info.rowPitch.push_back(rowPitch);
 				writtenBytes += GetFileSize(filePath);
 			}
 			catch (...) {
@@ -632,10 +656,12 @@ namespace Mus {
 	void NormalMapStore::ClearDiskCache()
 	{
         std::lock_guard lifecycle(diskLifecycleLock);
+        const bool clearFiles = Config::GetSingleton().GetClearDiskCache();
+        if (clearFiles) diskGeneration.fetch_add(1, std::memory_order_acq_rel);
         diskWriter.PauseAndDiscard();
         struct ResumeWriter { DiskWriteQueue<TextureResourcePtr>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
         std::lock_guard ioLock(diskIOLock);
-		if (!Config::GetSingleton().GetClearDiskCache())
+		if (!clearFiles)
             return;
         {
             std::lock_guard lg(diskCacheLock);

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 #include "../include/GPURasterBudget.h"
+#include "../include/GPURasterDispatch.h"
 using Microsoft::WRL::ComPtr;
 static void Check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 static void HR(HRESULT hr){Check(SUCCEEDED(hr),"D3D11 failed");}
@@ -79,6 +80,18 @@ int main(){
             D3D11_SHADER_RESOURCE_VIEW_DESC srv{};srv.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;srv.Buffer.NumElements=count;
             HR(device->CreateShaderResourceView(buffers[slot].Get(),&srv,&views[slot]));
         }
+        std::vector<std::uint8_t> largeFaces;
+        auto geometryBudget = Mus::RasterGeometrySampleLimit(width, height);
+        auto batchBudget = Mus::RasterBatchSampleLimit;
+        for (unsigned i = 3; i < 15; i += 3) {
+            bool large = false;
+            const auto& a = uvs[indices[i]];
+            const auto& b = uvs[indices[i + 1]];
+            const auto& c = uvs[indices[i + 2]];
+            Check(Mus::ReserveGPURasterSamples({a.x,a.y}, {b.x,b.y}, {c.x,c.y}, width, height,
+                geometryBudget, batchBudget, large), "fixture exceeds geometry budget");
+            largeFaces.push_back(large);
+        }
         std::array<unsigned,16> constants{width,height,3,15,0,0,0,0,0,0,8,0};
         constants[12] = (3 * width + 1) * (3 * height + 1) > 32768;
         D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(constants);cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
@@ -145,14 +158,17 @@ int main(){
             ID3D11UnorderedAccessView* outputs[]{colorUAV.Get(),ownerUAV.Get()};context->CSSetUnorderedAccessViews(0,2,outputs,nullptr);
             for(unsigned pass=0;pass<2;++pass){
                 constants[11]=pass;
-                std::vector<std::pair<unsigned,unsigned>> chunks;
-                if(trial==0)chunks={{3,15}}; // All triangles in one dispatch.
-                else if(trial==1)chunks={{9,15},{3,9}}; // High priorities submitted first.
-                else{
-                    chunks={{3,6},{6,9},{9,12},{12,15}};
+                std::vector<Mus::GPURasterChunk> chunks;
+                if(trial==0)chunks={{3,15,std::any_of(largeFaces.begin(),largeFaces.end(),[](auto value){return value!=0;})}};
+                else {
+                    chunks=Mus::PlanGPURasterChunks(3,largeFaces,trial==1 ? 2u : 1u);
                     std::shuffle(chunks.begin(),chunks.end(),random);
                 }
-                for(const auto& [begin,end]:chunks){constants[2]=begin;constants[3]=end;context->UpdateSubresource(constant.Get(),0,nullptr,constants.data(),0,0);context->Dispatch(1,constants[12] ? 64 : 1,1);}
+                for(const auto& chunk:chunks){
+                    constants[2]=chunk.indicesStart;constants[3]=chunk.indicesEnd;constants[12]=chunk.parallelRaster;
+                    context->UpdateSubresource(constant.Get(),0,nullptr,constants.data(),0,0);
+                    context->Dispatch(((chunk.indicesEnd-chunk.indicesStart)/3+63)/64,chunk.parallelRaster ? 64 : 1,1);
+                }
                 // Trial zero diagnoses the claim phase. All other trials match
                 // production: no intermediate readback/Map/CPU completion wait.
                 if(pass==0 && trial==0){

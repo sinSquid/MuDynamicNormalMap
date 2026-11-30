@@ -17,7 +17,8 @@ namespace PNS {
         auto path = fs::path("Data") / "SKSE" / "Plugins" / ConfigDirectory / "Config.json";
         logger::info("Config: Looking for config at: {}", path.string());
 
-        if (!fs::exists(path)) {
+        std::error_code statusError;
+        if (!fs::is_regular_file(path, statusError)) {
             logger::error("Config: Config.json not found at {}", path.string());
             return;
         }

@@ -12,6 +12,7 @@ prefix=r"""
 #include "ConditionSyntax.h"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -33,11 +34,11 @@ std::vector<std::string> split(const std::string& text,const std::string& separa
 std::uint32_t GetHex(const std::string& text){return std::strtoul(text.c_str(),nullptr,16);}
 class ConditionManager {
 public:
-    enum ConditionType {IsFemale,IsChild,IsActor,HasKeywordEditorID,None,MissingFunction,Error};
+    enum ConditionType {IsFemale,IsChild,IsActor,HasKeywordEditorID,HasHeadPartEditorID,IsFactionRankGreaterOrEquel,IsFactionRankGreaterOrEqual,None,MissingFunction,Error};
     struct ConditionItem {bool NOT=false;ConditionType type=Error;std::string pluginName,arg;std::uint32_t id=0;};
     using ConditionItemOr=std::vector<ConditionItem>;
     struct Condition {std::string originalCondition,fileName;std::vector<ConditionItemOr> AND;};
-    std::unordered_map<std::string,ConditionType> ConditionMap{{"isfemale",IsFemale},{"ischild",IsChild},{"isactor",IsActor},{"haskeywordeditorid",HasKeywordEditorID},{"none",None},{"missingfunction",MissingFunction}};
+    std::unordered_map<std::string,ConditionType> ConditionMap{{"isfemale",IsFemale},{"ischild",IsChild},{"isactor",IsActor},{"haskeywordeditorid",HasKeywordEditorID},{"isfactionrankgreaterorequal",IsFactionRankGreaterOrEqual},{"none",None},{"missingfunction",MissingFunction}};
     Condition ParseConditions(Condition condition);
     const ConditionType GetConditionType(std::string line,ConditionItem& item);
     bool GetConditionFunction(ConditionItem& item){return item.type!=MissingFunction && item.type!=Error;}
@@ -49,12 +50,14 @@ int main(){
     Mus::ConditionManager manager;
     using Type=Mus::ConditionManager::ConditionType;
     for(const auto* text:{"IsFemale() OR","OR IsFemale()","IsFemale() AND","NOT","IsFemale() OR Bogus()",
-        "MissingFunction() OR None()","IsFemale(","IsFemale())","IsFemale() junk","IsActor(a|1|b|extra)"}){
+        "NOT IsActor()", "NOT IsActor(foo|0xFFFFzz)", "NOT IsActor(foo|0)", "IsFactionRankGreaterOrEqual(x|123|4294967295)", "IsFemale(x)", "MissingFunction() OR None()","IsFemale(","IsFemale())","IsFemale() junk","IsActor(a|1|b|extra)"}){
         auto result=manager.ParseConditions({text,"bad.ini",{}});
         assert(result.AND.size()==1 && result.AND.front().empty());
     }
     auto empty=manager.ParseConditions({"  ","default.ini",{}});
     assert(empty.AND.size()==1 && empty.AND[0].size()==1 && empty.AND[0][0].type==Type::None);
+    auto rank=manager.ParseConditions({"IsFactionRankGreaterOrEqual(Test.esp|0x123|2)","rank.ini",{}});
+    assert(rank.AND[0].size()==1 && rank.AND[0][0].id==0x123 && rank.AND[0][0].arg=="2");
     auto upper=manager.ParseConditions({"HASKEYWORDEDITORID(ARMOR)ORISACTOR(x.esp|123)","upper.ini",{}});
     assert(upper.AND.size()==1 && upper.AND[0].size()==2);
     assert(upper.AND[0][0].arg=="ARMOR" && upper.AND[0][1].pluginName=="x.esp");

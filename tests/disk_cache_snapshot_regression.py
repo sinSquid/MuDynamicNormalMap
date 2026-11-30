@@ -128,6 +128,7 @@ struct NormalMapStore {
     INFO
     BUDGET
     std::atomic<std::uint64_t> diskReadBytes{0};
+    std::atomic<std::uint64_t> diskGeneration{0};
     std::recursive_mutex diskIOLock;
     std::mutex diskCacheLock,diskLifecycleLock;
     DiskWriteQueue<TextureResourcePtr> diskWriter;

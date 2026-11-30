@@ -8,6 +8,24 @@
 
 namespace Mus {
     namespace {
+        bool GeometryBuffersPending(RE::BSGeometry* geometry) {
+            const auto* shape = geometry ? geometry->AsTriShape() : nullptr;
+            if (!shape) return false;
+            auto desc = geometry->GetGeometryRuntimeData().vertexDesc;
+            if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) ||
+                !desc.HasFlag(RE::BSGraphics::Vertex::VF_UV)) return false;
+            const auto partition = GetSkinPartition(geometry);
+            if (!partition) return true;
+            const auto count = shape->GetTrishapeRuntimeData().vertexCount ?
+                shape->GetTrishapeRuntimeData().vertexCount : partition->vertexCount;
+            if (!count || !desc.GetSize() || !partition->numPartitions || partition->partitions.empty()) return true;
+            const auto* buffer = partition->partitions[0].buffData;
+            if (!buffer || !buffer->rawVertexData) return true;
+            for (const auto& part : partition->partitions)
+                if (part.triangles && !part.triList) return true;
+            return false;
+        }
+
         // Material writes target the game's renderer even when compute uses a second GPU.
         class MaterialLock {
         public:
@@ -82,7 +100,7 @@ namespace Mus {
             std::sort(actors.begin(), actors.end());
             actors.erase(std::unique(actors.begin(), actors.end()), actors.end());
         }
-        { std::lock_guard lock(updateSlotQueueLock); updateSlotQueue.clear(); }
+        { std::lock_guard lock(updateSlotQueueLock); updateSlotQueue.clear(); pendingBufferGroups.clear(); }
         ActorVertexHasher::GetSingleton().ResetRegistrations();
         geometryRetry.Clear();
         for (const auto id : actors) {
@@ -246,6 +264,7 @@ namespace Mus {
         PruneCompletedComputations();
         if (IsSaveLoading.load() || IsInLoading.load()) {
             geometryRetry.Clear();
+            { std::lock_guard lock(updateSlotQueueLock); pendingBufferGroups.clear(); }
             return;
         }
 
@@ -376,6 +395,7 @@ namespace Mus {
                 geometryRetry.Forget(id);
                 std::lock_guard lock(updateSlotQueueLock);
                 updateSlotQueue.erase(id);
+                pendingBufferGroups.erase(id);
                 continue;
             }
             // Recheck actual distance at dispatch, rather than waiting for the
@@ -384,6 +404,7 @@ namespace Mus {
             if (!ConditionManager::GetSingleton().GetCondition(actor).Enable) {
                 std::lock_guard lock(updateSlotQueueLock);
                 updateSlotQueue.erase(id);
+                pendingBufferGroups.erase(id);
                 continue;
             }
             auto root = actor->loadedData->data3D.get();
@@ -398,7 +419,11 @@ namespace Mus {
                 slots = it->second;
                 updateSlotQueue.erase(it);
             }
-            if (retryState == GeometryRetry::State::Blacklisted) continue;
+            if (retryState == GeometryRetry::State::Blacklisted) {
+                std::lock_guard lock(updateSlotQueueLock);
+                pendingBufferGroups.erase(id);
+                continue;
+            }
             ++scans;
             auto geometries = GetAllGeometries(actor);
             if (geometries.empty()) {
@@ -407,8 +432,10 @@ namespace Mus {
                     updateSlotQueue[id] |= slots;
                 }
             } else {
-                geometryRetry.Forget(id);
-                QUpdateNormalMapImpl(actor, std::move(geometries), slots);
+                if (!QUpdateNormalMapImpl(actor, std::move(geometries), slots) && !stoppingComputations.load()) {
+                    std::lock_guard lock(updateSlotQueueLock);
+                    updateSlotQueue[id] |= slots;
+                }
             }
         }
 
@@ -521,11 +548,14 @@ namespace Mus {
             bipedSlot &= ~BipedObjectSlot::kHead;
         if (!bipedSlot)
             return !requireEnqueue;
+        bool reactivatedBuffers = false;
         {
             std::lock_guard lg(updateSlotQueueLock);
+            reactivatedBuffers = pendingBufferGroups.erase(id) != 0;
             updateSlotQueue[id] |= bipedSlot;
             priorityQueuedActor = id;
         }
+        if (reactivatedBuffers) geometryRetry.Forget(id);
         logger::debug("{}::{:x}::{} : queue added 0x{:x}", __func__, id, actorName, bipedSlot);
         return true;
     }
@@ -551,6 +581,20 @@ namespace Mus {
 		logger::debug("{}::{:x}::{} : get geometry datas...", __func__, a_actor->formID, a_actor->GetName());
 		RE::FormID id = a_actor->formID;
 		std::string actorName = a_actor->GetName();
+        const auto sourceRoot = a_actor->loadedData->data3D;
+        const auto rootIdentity = reinterpret_cast<std::uintptr_t>(sourceRoot.get());
+        const auto race = a_actor->GetRace();
+        const auto raceID = race ? race->formID : 0;
+        std::unordered_set<std::string> retryOnly;
+        {
+            std::lock_guard lock(updateSlotQueueLock);
+            const auto found = pendingBufferGroups.find(id);
+            if (found != pendingBufferGroups.end()) {
+                if (found->second.root == rootIdentity && found->second.race == raceID) retryOnly = found->second.names;
+                else pendingBufferGroups.erase(found);
+            }
+        }
+        std::unordered_set<std::string> unavailableGroups;
 		const float detailStrength = Papyrus::ReadDetailStrength(id, condition.DetailStrength);
         const auto saveDetailTexturePath = GetDetailNormalMapPath(a_actor);
         const auto saveOverlayTexturePath = GetOverlayNormalMapPath(a_actor);
@@ -600,14 +644,19 @@ namespace Mus {
 			if ((!condition.HeadEnable || !Config::GetSingleton().GetHeadEnable()) && slot == RE::BIPED_OBJECT::kHead)
 				continue;
 
-			if (!newGeometryData->CopyGeometryData(geo)) continue;
+            const auto textureName = GetTextureName(a_actor, slot, texturePath);
+            const bool requested = (bipedSlot & (1u << slot)) != 0;
+			if (!newGeometryData->CopyGeometryData(geo)) {
+                if (requested && GeometryBuffersPending(geo)) unavailableGroups.insert(textureName);
+                continue;
+            }
 
-			if (bipedSlot & 1 << slot)
+			if (requested)
             {
                 UpdateTextureSet newSet;
                 newSet.slot = slot;
                 newSet.geometryName = geo->name.c_str();
-                newSet.textureName = GetTextureName(a_actor, slot, texturePath);
+                newSet.textureName = textureName;
                 newSet.srcTexturePath = texturePath;
 
                 auto [paths, inserted] = pathsBySource.try_emplace(texturePath);
@@ -625,46 +674,62 @@ namespace Mus {
 
 				newSet.detailStrength = detailStrength;
 
-				logger::debug("{:x}::{} : {} - queue added on update object normalmap", id, actorName, geo->name.c_str());
-
-				if (!Config::GetSingleton().GetRevertNormalMap())
-                {
-                    MaterialLock materialLock;
-                    if (IsExistLastNormalMap(id, newSet.slot, newSet.textureName) &&
-                        !PNS::OwnsInstalledGeometry(id, geo)) {
-                        // Keep a live owned layer until a replacement actually succeeds.
-                        // This fast reattach also writes a material, before the async result.
-                        if (PNS::ModuleEnabled()) {
-                            material = PNS::PrivateNormalMaterial(id, geo);
-                            if (!material) continue;
-                        }
-                        if (Shader::TextureLoadManager::CreateSourceTexture(newSet.textureName, material->normalTexture) >= 0 &&
-                            !Config::GetSingleton().GetDebugTexture())
-                            PNS::RetireInstalledGeometry(id, geo);
-                    }
-                }
                 newUpdateSet.push_back(std::make_pair(geo, std::move(newSet)));
-
-				ActorVertexHasher::GetSingleton().Register(a_actor, geo);
-
-				if (overrideInterfaceAPI->OverrideInterfaceload())
-				{
-					if (Config::GetSingleton().GetRemoveSkinOverrides())
-					{
-						overrideInterfaceAPI->RemoveSkinOverride(a_actor, gender == RE::SEX::kFemale, false, 1 << slot, OverrideInterfaceAPI::Key::ShaderTexture, RE::BGSTextureSet::Textures::kNormal);
-						logger::info("{:x}::{} : {} - remove skin override for normalmap update", id, actorName, geo->name.c_str());
-					}
-					if (Config::GetSingleton().GetRemoveNodeOverrides())
-					{
-						overrideInterfaceAPI->RemoveNodeOverride(a_actor, gender == RE::SEX::kFemale, geo->name, OverrideInterfaceAPI::Key::ShaderTexture, RE::BGSTextureSet::Textures::kNormal);
-						logger::info("{:x}::{} : {} - remove node override for normalmap update", id, actorName, geo->name.c_str());
-					}
-                }
 			}
         }
 
-		QUpdateNormalMapImpl(a_actor->formID, actorName, newGeometryData, newUpdateSet, a_actor->loadedData->data3D);
-		return true;
+        const bool retry = !unavailableGroups.empty();
+        if (retry) {
+            // No live writes during the bounded initial retries. Once they are
+            // exhausted, only incomplete texture groups remain in the retry set.
+            if (geometryRetry.Defer(id, rootIdentity, raceID)) return false;
+            std::erase_if(newUpdateSet, [&](const auto& entry) {
+                return unavailableGroups.contains(entry.second.textureName) ||
+                    (!retryOnly.empty() && !retryOnly.contains(entry.second.textureName));
+            });
+            std::lock_guard lock(updateSlotQueueLock);
+            pendingBufferGroups.insert_or_assign(id, PendingBufferGroups{rootIdentity, raceID, std::move(unavailableGroups)});
+        } else {
+            // Every requested group is now ready. Use this complete snapshot to
+            // rebuild prior groups once too: newly arrived geometry can change
+            // normals across welded boundaries. No missing-only batch precedes it.
+            geometryRetry.Forget(id);
+            std::lock_guard lock(updateSlotQueueLock);
+            pendingBufferGroups.erase(id);
+        }
+
+        // Preflight is complete: side effects apply only to groups being submitted.
+        for (auto it = newUpdateSet.begin(); it != newUpdateSet.end();) {
+            auto* geo = it->first;
+            const auto& newSet = it->second;
+            const auto slot = newSet.slot;
+            auto* shader = netimmerse_cast<RE::BSLightingShaderProperty*>(geo->GetGeometryRuntimeData().shaderProperty.get());
+            auto* material = shader ? skyrim_cast<RE::BSLightingShaderMaterialBase*>(shader->material) : nullptr;
+            if (!material) { it = newUpdateSet.erase(it); continue; }
+            if (!Config::GetSingleton().GetRevertNormalMap()) {
+                MaterialLock materialLock;
+                if (IsExistLastNormalMap(id, newSet.slot, newSet.textureName) && !PNS::OwnsInstalledGeometry(id, geo)) {
+                    if (PNS::ModuleEnabled()) {
+                        material = PNS::PrivateNormalMaterial(id, geo);
+                        if (!material) { it = newUpdateSet.erase(it); continue; }
+                    }
+                    if (Shader::TextureLoadManager::CreateSourceTexture(newSet.textureName, material->normalTexture) >= 0 &&
+                        !Config::GetSingleton().GetDebugTexture()) PNS::RetireInstalledGeometry(id, geo);
+                }
+            }
+            ActorVertexHasher::GetSingleton().Register(a_actor, geo);
+            if (overrideInterfaceAPI->OverrideInterfaceload()) {
+                if (Config::GetSingleton().GetRemoveSkinOverrides())
+                    overrideInterfaceAPI->RemoveSkinOverride(a_actor, gender == RE::SEX::kFemale, false, 1u << slot,
+                        OverrideInterfaceAPI::Key::ShaderTexture, RE::BGSTextureSet::Textures::kNormal);
+                if (Config::GetSingleton().GetRemoveNodeOverrides())
+                    overrideInterfaceAPI->RemoveNodeOverride(a_actor, gender == RE::SEX::kFemale, geo->name,
+                        OverrideInterfaceAPI::Key::ShaderTexture, RE::BGSTextureSet::Textures::kNormal);
+            }
+            ++it;
+        }
+        QUpdateNormalMapImpl(a_actor->formID, actorName, newGeometryData, newUpdateSet, sourceRoot);
+        return !retry;
 	}
 	void TaskManager::QUpdateNormalMapImpl(RE::FormID a_actorID, std::string a_actorName, GeometryDataPtr a_geoData, UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot)
 	{
@@ -1445,6 +1510,7 @@ namespace Mus {
                         InitialSetting();
                         actorWorkState->Clear();
                         geometryRetry.Clear();
+                        { std::lock_guard lock(updateSlotQueueLock); pendingBufferGroups.clear(); }
                         const bool rulesLoaded = static_cast<MultipleConfig*>(&Config::GetSingleton())->LoadConditionFile();
                         ObjectNormalMapUpdater::GetSingleton().Init();
                         if (!rulesLoaded) {

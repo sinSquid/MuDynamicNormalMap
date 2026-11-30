@@ -3,12 +3,68 @@
 #include "NormalMath.h"
 #include "CPURasterTiles.h"
 #include "GPURasterBudget.h"
+#include "GPURasterDispatch.h"
+#include "TextureMergeOrder.h"
 #include <array>
 #include <bit>
 #include "FutureBatch.h"
 #include "SettingsCatalog.h"
+#include "SourceAssetVersion.h"
 
 namespace Mus {
+    namespace {
+        struct AssetVersionShard {
+            std::mutex mutex;
+            std::unordered_map<std::string, std::string> versions;
+        };
+        struct SourceAssetVersions {
+            std::array<AssetVersionShard, 16> shards;
+            // An unreadable input cannot safely reuse another session's disk entry.
+            const std::string unreadable = "unreadable-" + std::to_string(
+                std::chrono::system_clock::now().time_since_epoch().count()) + "-" + std::to_string(GetCurrentProcessId());
+
+            std::string Version(std::string path) {
+                if (path.empty()) return "-";
+                std::replace(path.begin(), path.end(), '/', '\\');
+                path = stringRemoveStarts(path, "data\\");
+                if (!stringStartsWith(path, "textures\\")) path = "textures\\" + path;
+                const auto key = lowLetter(path);
+                auto& shard = shards[std::hash<std::string>{}(key) % shards.size()];
+                std::lock_guard lock(shard.mutex);
+                if (const auto it = shard.versions.find(key); it != shard.versions.end()) return it->second;
+                RE::BSResourceNiBinaryStream asset(path);
+                if (!asset.good() || !asset.stream || asset.stream->DoOpen() != RE::BSResource::ErrorCode::kNone)
+                    return unreadable;
+                const std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> hash(XXH3_createState(), XXH3_freeState);
+                if (!hash || XXH3_64bits_reset(hash.get()) != XXH_OK) return unreadable;
+                std::array<char, 64 * 1024> chunk;
+                std::uint64_t remaining = asset.stream->totalSize;
+                while (remaining) {
+                    const auto request = std::min<std::uint64_t>(remaining, chunk.size());
+                    std::uint64_t read = 0;
+                    if (asset.stream->DoRead(chunk.data(), request, read) != RE::BSResource::ErrorCode::kNone ||
+                        !read || read > request || XXH3_64bits_update(hash.get(), chunk.data(), read) != XXH_OK)
+                        return unreadable;
+                    remaining -= read;
+                }
+                auto version = std::to_string(XXH3_64bits_digest(hash.get()));
+                shard.versions.emplace(key, version);
+                return version;
+            }
+        };
+        std::atomic<std::shared_ptr<SourceAssetVersions>> assetVersions{std::make_shared<SourceAssetVersions>()};
+        std::string PersistentInputVersions(const UpdateTextureSet& inputs) {
+            const auto tuning = Config::GetSingleton().GetRuntimeTuning();
+            if (!tuning->DiskCache || tuning->ClearDiskCache) return {};
+            const auto versions = assetVersions.load();
+            return "|assets1|" + versions->Version(inputs.srcTexturePath) + "|" +
+                versions->Version(inputs.detailTexturePath) + "|" +
+                versions->Version(inputs.overlayTexturePath) + "|" + versions->Version(inputs.maskTexturePath);
+        }
+    }
+    void RefreshSourceAssetVersions() {
+        assetVersions.store(std::make_shared<SourceAssetVersions>());
+    }
     namespace {
         class GPUTimeScope {
         public:
@@ -245,9 +301,10 @@ namespace Mus {
 
 		//find texture from cache
         std::sort(a_updateSet.begin(), a_updateSet.end(), [&](const auto& a, const auto& b) {
-            // Missing identities were removed above; equal counts stay equivalent.
-            return geometryByIdentity.at(a.first)->objInfo.vertexCount() >
-                geometryByIdentity.at(b.first)->objInfo.vertexCount();
+            const auto* first = geometryByIdentity.at(a.first);
+            const auto* second = geometryByIdentity.at(b.first);
+            return BeforeTextureMerge(first->objInfo.vertexCount(), first->hash,
+                second->objInfo.vertexCount(), second->hash);
         });
         // Snapshot complete groups before cache hits erase entries from the update set.
         std::unordered_map<std::string, std::vector<std::uint64_t>> expectedComponents;
@@ -471,7 +528,7 @@ namespace Mus {
 										+ updateSet.overlayTexturePath + "|"
 										+ updateSet.maskTexturePath + "|"
 										+ FloatValueText(updateSet.detailStrength) + "|"
-										+ std::to_string(geoHash));
+										+ std::to_string(geoHash) + PersistentInputVersions(updateSet));
 	}
 
 	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet)
@@ -1007,8 +1064,11 @@ namespace Mus {
 
             Microsoft::WRL::ComPtr<ID3D11Texture2D> dstTexture2D = nullptr;
             auto gpuGeometrySamples = RasterGeometrySampleLimit(dstDesc.Width, dstDesc.Height);
-            bool largeTriangle = false;
+            const auto totalTris = objInfo.indicesCount() / 3;
+            std::vector<std::uint8_t> largeTriangles;
+            largeTriangles.reserve(totalTris);
             for (auto index = objInfo.indicesStart; index < objInfo.indicesEnd; index += 3) {
+                bool largeTriangle = false;
                 const auto i0 = a_data->indices[index], i1 = a_data->indices[index + 1], i2 = a_data->indices[index + 2];
                 if (i0 >= a_data->uvs.size() || i1 >= a_data->uvs.size() || i2 >= a_data->uvs.size() ||
                     !ReserveGPURasterSamples(a_data->uvs[i0], a_data->uvs[i1], a_data->uvs[i2],
@@ -1016,7 +1076,15 @@ namespace Mus {
                     logger::warn("{}::{:x}::{} : unsupported UV or GPU raster budget exceeded", _func_, a_actorID, update.second.geometryName);
                     return {};
                 }
+                largeTriangles.push_back(largeTriangle ? 1 : 0);
             }
+            if (!totalTris) continue;
+            const bool directDispatch = sl.IsSecondGPU() || isNoSplitGPU;
+            const auto subResolution = std::max(1u, 4096u / (1u << divideTaskQ));
+            const auto subSize = directDispatch ? 1u : std::min(totalTris,
+                std::max(1u, (dstDesc.Width / subResolution) * (dstDesc.Height / subResolution)));
+            const auto chunks = PlanGPURasterChunks(objInfo.indicesStart, largeTriangles,
+                (totalTris + subSize - 1) / subSize);
             hr = device->CreateTexture2D(&dstDesc, nullptr, &dstTexture2D);
             if (FAILED(hr))
             {
@@ -1076,10 +1144,6 @@ namespace Mus {
                 context->ClearUnorderedAccessViewUint(pixelOwnerUAV.Get(), unowned);
             }
 
-
-            const UINT width = dstDesc.Width;
-            const UINT height = dstDesc.Height;
-
             if (Config::GetSingleton().GetUpdateNormalMapTime1())
                 PerformanceLog(std::string(_func_) + "::" + GetHexStr(a_actorID) + "::" + update.second.geometryName, true, false);
 
@@ -1095,125 +1159,67 @@ namespace Mus {
             cbData.tangentZCorrection = tangentZCorrection ? 1 : 0;
             cbData.detailStrength = update.second.detailStrength;
             cbData.vertexEnd = a_data->vertices.size();
-            cbData.parallelRaster = largeTriangle;
-            
-            const std::uint32_t totalTris = objInfo.indicesCount() / 3;
-            if (totalTris == 0) continue;
-            // Join every ownership submission before queueing any color work.
-            // Immediate-context command order supplies the inter-dispatch barrier;
-            // no CPU/GPU wait or per-chunk ownership reset is needed.
             const bool measureGPU = Config::GetSingleton().GetUpdateNormalMapTime2();
-            for (UINT ownershipPass = 0; ownershipPass < 2; ++ownershipPass)
-            {
-                cbData.ownershipPass = ownershipPass;
-                const std::string phaseLabel = ownershipPass == 0 ? "::ownership" : "::shade";
-                if (sl.IsSecondGPU() || isNoSplitGPU)
+            const auto dispatchChunk = [&](const GPURasterChunk& chunk, UINT phase, const std::string& phaseLabel) {
+                auto parameters = cbData;
+                parameters.indicesStart = chunk.indicesStart;
+                parameters.indicesEnd = chunk.indicesEnd;
+                parameters.ownershipPass = phase;
+                parameters.parallelRaster = chunk.parallelRaster;
+                std::optional<GPUTimeScope> timing;
+                if (measureGPU)
+                    timing.emplace(device, context, std::string(_func_) + "::" + GetHexStr(a_actorID) + "::" +
+                        update.second.geometryName + "::" + std::to_string(chunk.indicesStart) + phaseLabel);
                 {
-                    const std::uint32_t dispatch = (totalTris + 64 - 1) / 64;
-
-                    std::optional<GPUTimeScope> timing;
-                    if (measureGPU)
-                        timing.emplace(device, context, std::string(_func_) + "::" + GetHexStr(a_actorID) + "::" + update.second.geometryName + phaseLabel);
-
-                    bool mapSucceeded = true;
+                    UpdateNormalMapBackup sb;
+                    Shader::ShaderLockGuard slg(sl);
+                    ShaderBackupGuard sbg(context, sb);
                     {
-                        UpdateNormalMapBackup sb;
-                        Shader::ShaderLockGuard slg(sl);
-                        ShaderBackupGuard sbg(context, sb);
-                        {
-                            Shader::MapGuard mg(context, updateNormalMapBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
-                            if (!mg.IsValid())
-                            {
-                                logger::error("{}::{:x}::{} : Failed to map buffer ({})", _func_, a_actorID, update.second.geometryName, mg.GetHR());
-                                mapSucceeded = false;
-                            }
-                            else *mg.Get<UpdateNormalMapBufferData>() = cbData;
+                        Shader::MapGuard mg(context, updateNormalMapBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                        if (!mg.IsValid()) {
+                            logger::error("{}::{:x}::{} : Failed to map buffer ({})", _func_, a_actorID, update.second.geometryName, mg.GetHR());
+                            return false;
                         }
-                        if (mapSucceeded) {
-                            context->CSSetShader(updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
-                            context->CSSetConstantBuffers(0, 1, updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
-                            context->CSSetShaderResources(0, 1, geoData->vertexSRV.GetAddressOf());
-                            context->CSSetShaderResources(1, 1, geoData->uvSRV.GetAddressOf());
-                            context->CSSetShaderResources(2, 1, geoData->normalSRV.GetAddressOf());
-                            context->CSSetShaderResources(3, 1, geoData->tangentSRV.GetAddressOf());
-                            context->CSSetShaderResources(4, 1, geoData->bitangentSRV.GetAddressOf());
-                            context->CSSetShaderResources(5, 1, geoData->indicesSRV.GetAddressOf());
-                            context->CSSetShaderResources(6, 1, newResourceData->srcShaderResourceView.GetAddressOf());
-                            context->CSSetShaderResources(7, 1, newResourceData->detailShaderResourceView.GetAddressOf());
-                            context->CSSetShaderResources(8, 1, newResourceData->overlayShaderResourceView.GetAddressOf());
-                            context->CSSetShaderResources(9, 1, newResourceData->maskShaderResourceView.GetAddressOf());
-                            context->CSSetUnorderedAccessViews(0, 1, dstUnorderedAccessView.GetAddressOf(), nullptr);
-                            context->CSSetUnorderedAccessViews(1, 1, pixelOwnerUAV.GetAddressOf(), nullptr);
-                            context->CSSetSamplers(0, 1, samplerState[isSecondGPUEnabled].GetAddressOf());
-                            context->Dispatch(dispatch, largeTriangle ? 64 : 1, 1);
-                        }
+                        *mg.Get<UpdateNormalMapBufferData>() = parameters;
                     }
-
-                    if (!mapSucceeded) return {};
-                    if (timing) timing->Finish();
+                    context->CSSetShader(updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
+                    context->CSSetConstantBuffers(0, 1, updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
+                    context->CSSetShaderResources(0, 1, geoData->vertexSRV.GetAddressOf());
+                    context->CSSetShaderResources(1, 1, geoData->uvSRV.GetAddressOf());
+                    context->CSSetShaderResources(2, 1, geoData->normalSRV.GetAddressOf());
+                    context->CSSetShaderResources(3, 1, geoData->tangentSRV.GetAddressOf());
+                    context->CSSetShaderResources(4, 1, geoData->bitangentSRV.GetAddressOf());
+                    context->CSSetShaderResources(5, 1, geoData->indicesSRV.GetAddressOf());
+                    context->CSSetShaderResources(6, 1, newResourceData->srcShaderResourceView.GetAddressOf());
+                    context->CSSetShaderResources(7, 1, newResourceData->detailShaderResourceView.GetAddressOf());
+                    context->CSSetShaderResources(8, 1, newResourceData->overlayShaderResourceView.GetAddressOf());
+                    context->CSSetShaderResources(9, 1, newResourceData->maskShaderResourceView.GetAddressOf());
+                    context->CSSetUnorderedAccessViews(0, 1, dstUnorderedAccessView.GetAddressOf(), nullptr);
+                    context->CSSetUnorderedAccessViews(1, 1, pixelOwnerUAV.GetAddressOf(), nullptr);
+                    context->CSSetSamplers(0, 1, samplerState[isSecondGPUEnabled].GetAddressOf());
+                    const auto triangleCount = (chunk.indicesEnd - chunk.indicesStart) / 3;
+                    context->Dispatch((triangleCount + 63) / 64, chunk.parallelRaster ? 64 : 1, 1);
                 }
-                else
-                {
-                    const std::uint32_t subResolution = std::max(1u, 4096u / (1u << divideTaskQ));
-                    const std::uint32_t subSize = std::min(totalTris, std::max(1u, (width / subResolution) * (height / subResolution)));
-
-                    const std::uint32_t numSubTris = (totalTris + subSize - 1) / subSize;
-                    const std::uint32_t dispatch = (numSubTris + 64 - 1) / 64;
+                if (timing) timing->Finish();
+                return true;
+            };
+            // Reuse absolute ranges in both phases. Every claim submission has
+            // joined before any shade submission, regardless of queue ordering.
+            for (UINT phase = 0; phase < 2; ++phase) {
+                const std::string phaseLabel = phase == 0 ? "::ownership" : "::shade";
+                if (directDispatch) {
+                    for (const auto& chunk : chunks)
+                        if (!dispatchChunk(chunk, phase, phaseLabel)) return {};
+                } else {
                     std::atomic_bool batchSucceeded{true};
                     FutureBatch gpuTasks;
-                    for (std::size_t subIndex = 0; subIndex < subSize; subIndex++)
-                    {
-                        const std::uint32_t indicesStart = objInfo.indicesStart + subIndex * numSubTris * 3;
-                        if (indicesStart >= objInfo.indicesEnd) break;
-                        auto cbData_ = cbData;
-                        cbData_.indicesStart = indicesStart;
-                        cbData_.indicesEnd = std::min(objInfo.indicesEnd, indicesStart + numSubTris * 3);
-                        gpuTasks.Submit(*gpuTask, [&, cbData_, subIndex, phaseLabel]() {
-                            std::optional<GPUTimeScope> timing;
-                            if (measureGPU)
-                                timing.emplace(device, context, std::string(_func_) + "::" + GetHexStr(a_actorID) + "::" + update.second.geometryName + "::" + std::to_string(subIndex) + phaseLabel);
-
-                            bool mapSucceeded = true;
-                            {
-                                UpdateNormalMapBackup sb;
-                                Shader::ShaderLockGuard slg(sl);
-                                ShaderBackupGuard sbg(context, sb);
-                                {
-                                    Shader::MapGuard mg(context, updateNormalMapBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
-                                    if (!mg.IsValid())
-                                    {
-                                        logger::error("{}::{:x}::{} : Failed to map buffer ({})", _func_, a_actorID, update.second.geometryName, mg.GetHR());
-                                        batchSucceeded.store(false, std::memory_order_relaxed);
-                                        mapSucceeded = false;
-                                    }
-                                    else *mg.Get<UpdateNormalMapBufferData>() = cbData_;
-                                }
-                                if (mapSucceeded) {
-                                    context->CSSetShader(updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
-                                    context->CSSetConstantBuffers(0, 1, updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
-                                    context->CSSetShaderResources(0, 1, geoData->vertexSRV.GetAddressOf());
-                                    context->CSSetShaderResources(1, 1, geoData->uvSRV.GetAddressOf());
-                                    context->CSSetShaderResources(2, 1, geoData->normalSRV.GetAddressOf());
-                                    context->CSSetShaderResources(3, 1, geoData->tangentSRV.GetAddressOf());
-                                    context->CSSetShaderResources(4, 1, geoData->bitangentSRV.GetAddressOf());
-                                    context->CSSetShaderResources(5, 1, geoData->indicesSRV.GetAddressOf());
-                                    context->CSSetShaderResources(6, 1, newResourceData->srcShaderResourceView.GetAddressOf());
-                                    context->CSSetShaderResources(7, 1, newResourceData->detailShaderResourceView.GetAddressOf());
-                                    context->CSSetShaderResources(8, 1, newResourceData->overlayShaderResourceView.GetAddressOf());
-                                    context->CSSetShaderResources(9, 1, newResourceData->maskShaderResourceView.GetAddressOf());
-                                    context->CSSetUnorderedAccessViews(0, 1, dstUnorderedAccessView.GetAddressOf(), nullptr);
-                                    context->CSSetUnorderedAccessViews(1, 1, pixelOwnerUAV.GetAddressOf(), nullptr);
-                                    context->CSSetSamplers(0, 1, samplerState[isSecondGPUEnabled].GetAddressOf());
-                                    context->Dispatch(dispatch, largeTriangle ? 64 : 1, 1);
-                                }
-                            }
-
-                            if (mapSucceeded && timing) timing->Finish();
+                    for (const auto& chunk : chunks)
+                        gpuTasks.Submit(*gpuTask, [&, chunk, phase, phaseLabel] {
+                            if (!dispatchChunk(chunk, phase, phaseLabel))
+                                batchSucceeded.store(false, std::memory_order_relaxed);
                         });
-                    }
                     gpuTasks.Join();
-                    if (!batchSucceeded.load(std::memory_order_relaxed))
-                        return {};
+                    if (!batchSucceeded.load(std::memory_order_relaxed)) return {};
                 }
             }
 
@@ -1588,19 +1594,23 @@ namespace Mus {
 		//merge texture
 		{
 			bool merged = false;
-            auto results_ = results;
-            std::sort(results_.begin(), results_.end(), [](NormalMapResult& a, NormalMapResult& b) {
-                return a.vertexCount > b.vertexCount;
+            std::vector<NormalMapResult*> ordered;
+            ordered.reserve(results.size());
+            for (auto& result : results) ordered.push_back(&result);
+            std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+                return BeforeTextureMerge(a->vertexCount, a->hash, b->vertexCount, b->hash);
             });
-            for (const auto& dst : results_)
+            for (const auto* destination : ordered)
             {
+                const auto& dst = *destination;
                 if (dst.existResource || failedCopyResources.contains(dst.geometry))
                     continue;
                 if (mergedTextureGeometries.find(dst.geometry) != mergedTextureGeometries.end())
                     continue;
 
-                for (auto& src : results)
+                for (auto* source : ordered)
                 {
+                    auto& src = *source;
                     if (src.existResource || failedCopyResources.contains(src.geometry))
                         continue;
 					if (src.geometry == dst.geometry)
@@ -1767,19 +1777,23 @@ namespace Mus {
         // merge texture
         {
             bool merged = false;
-            auto results_ = results;
-            std::sort(results_.begin(), results_.end(), [](NormalMapResult& a, NormalMapResult& b) {
-                return a.vertexCount > b.vertexCount;
+            std::vector<NormalMapResult*> ordered;
+            ordered.reserve(results.size());
+            for (auto& result : results) ordered.push_back(&result);
+            std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+                return BeforeTextureMerge(a->vertexCount, a->hash, b->vertexCount, b->hash);
             });
-            for (const auto& dst : results_)
+            for (const auto* destination : ordered)
             {
+                const auto& dst = *destination;
                 if (dst.existResource || failedCopyResources.contains(dst.geometry))
                     continue;
                 if (mergedTextureGeometries.find(dst.geometry) != mergedTextureGeometries.end())
                     continue;
 
-                for (auto& src : results)
+                for (auto* source : ordered)
                 {
+                    auto& src = *source;
                     if (src.existResource || failedCopyResources.contains(src.geometry))
                         continue;
                     if (src.geometry == dst.geometry)

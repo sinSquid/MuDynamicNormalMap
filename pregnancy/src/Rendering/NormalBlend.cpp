@@ -114,9 +114,28 @@ void main(uint3 id : SV_DispatchThreadID) {
         error_ = std::string(operation) + " failed (HRESULT " + std::to_string(static_cast<unsigned>(result)) + ")";
         return false;
     }
+    struct NormalBlend::DeviceResources {
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> deferred;
+        ComPtr<ID3D11ComputeShader> shader;
+        ComPtr<ID3D11Buffer> constants;
+        ComPtr<ID3D11SamplerState> sampler;
+        std::mutex recording;
+    };
+
     bool NormalBlend::Initialize(ID3D11Device* device) {
         if (!device) { error_ = "No D3D11 device"; return false; }
-        device_ = device;
+        // One retained device entry bounds the cache. Existing blends keep their
+        // own shared lease when a new renderer/device replaces the cached entry.
+        static std::mutex cacheLock;
+        static std::shared_ptr<DeviceResources> cached;
+        std::lock_guard lock(cacheLock);
+        if (cached && cached->device.Get() == device) {
+            resources_ = cached;
+            device_ = device;
+            error_.clear();
+            return true;
+        }
         static std::once_flag compileOnce;
         static ComPtr<ID3DBlob> code, errors;
         static HRESULT result = E_FAIL;
@@ -128,13 +147,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (errors) error_ += std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize());
             return false;
         }
-        if (!Check(device_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader_), "Create shader") ||
-            !Check(device_->CreateDeferredContext(0, &deferred_), "Create deferred context")) return false;
+        auto resources = std::make_shared<DeviceResources>();
+        resources->device = device;
+        if (!Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &resources->shader), "Create shader") ||
+            !Check(device->CreateDeferredContext(0, &resources->deferred), "Create deferred context")) return false;
         D3D11_BUFFER_DESC buffer{}; buffer.ByteWidth = 32; buffer.Usage = D3D11_USAGE_DEFAULT; buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (!Check(device_->CreateBuffer(&buffer,nullptr,&constants_), "Create constants")) return false;
+        if (!Check(device->CreateBuffer(&buffer,nullptr,&resources->constants), "Create constants")) return false;
         D3D11_SAMPLER_DESC sampler{}; sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sampler.MaxLOD = D3D11_FLOAT32_MAX;
-        return Check(device_->CreateSamplerState(&sampler,&sampler_), "Create sampler");
+        if (!Check(device->CreateSamplerState(&sampler,&resources->sampler), "Create sampler")) return false;
+        cached = resources;
+        resources_ = std::move(resources);
+        device_ = device;
+        error_.clear();
+        return true;
     }
     bool NormalBlend::CreateOutput(unsigned width, unsigned height) {
         if (!device_ || width == 0 || height == 0 || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
@@ -161,7 +187,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     bool NormalBlend::Render(ID3D11DeviceContext* immediate, ID3D11ShaderResourceView* base,
         ID3D11ShaderResourceView* target, const BlendSettings& settings, ID3D11ShaderResourceView* skinDetail) {
-        if (!immediate || !base || !uav_ || !mask_ || !shader_) return false;
+        if (!immediate || !base || !uav_ || !mask_ || !resources_) return false;
+        // Only recording state is shared; every blend owns its mask and output.
+        std::lock_guard recording(resources_->recording);
+        if (!resources_->deferred && !Check(resources_->device->CreateDeferredContext(0,
+                resources_->deferred.GetAddressOf()), "Recreate deferred context")) return false;
+        auto* deferred = resources_->deferred.Get();
         auto encoding = [](ID3D11ShaderResourceView* view) {
             D3D11_SHADER_RESOURCE_VIEW_DESC d{};
             if (view) view->GetDesc(&d);
@@ -171,18 +202,23 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         struct Constants { float amount, smoothing, blurRadius; unsigned hasTarget, width, height, replaceRegion, encodings; };
         const Constants values{settings.amount,settings.smoothing,settings.blurRadius,settings.hasTarget && target ? 1u:0u,width_,height_,settings.replaceRegion ? 1u:0u,encoding(skinDetail) | (encoding(target)<<2)};
-        deferred_->UpdateSubresource(constants_.Get(),0,nullptr,&values,0,0);
+        deferred->UpdateSubresource(resources_->constants.Get(),0,nullptr,&values,0,0);
         ID3D11ShaderResourceView* inputs[]{base,target ? target : base,mask_.Get(),skinDetail ? skinDetail : base};
-        auto* buffer = constants_.Get(); auto* sampler = sampler_.Get(); auto* uav = uav_.Get();
-        deferred_->CSSetShader(shader_.Get(),nullptr,0); deferred_->CSSetShaderResources(0,4,inputs);
-        deferred_->CSSetConstantBuffers(0,1,&buffer); deferred_->CSSetSamplers(0,1,&sampler);
-        deferred_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
-        deferred_->Dispatch((width_+7)/8,(height_+7)/8,1);
+        auto* buffer = resources_->constants.Get(); auto* sampler = resources_->sampler.Get(); auto* uav = uav_.Get();
+        deferred->CSSetShader(resources_->shader.Get(),nullptr,0); deferred->CSSetShaderResources(0,4,inputs);
+        deferred->CSSetConstantBuffers(0,1,&buffer); deferred->CSSetSamplers(0,1,&sampler);
+        deferred->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+        deferred->Dispatch((width_+7)/8,(height_+7)/8,1);
         ID3D11UnorderedAccessView* noUAV = nullptr;
-        deferred_->CSSetUnorderedAccessViews(0,1,&noUAV,nullptr);
-        deferred_->GenerateMips(view_.Get());
+        deferred->CSSetUnorderedAccessViews(0,1,&noUAV,nullptr);
+        deferred->GenerateMips(view_.Get());
         ComPtr<ID3D11CommandList> commands;
-        if (!Check(deferred_->FinishCommandList(FALSE,&commands),"Finish texture commands")) return false;
+        if (!Check(deferred->FinishCommandList(FALSE,&commands),"Finish texture commands")) {
+            // Discard an unfinished recording instead of replaying its resource
+            // bindings/commands into another actor's next composition.
+            resources_->deferred.Reset();
+            return false;
+        }
         immediate->ExecuteCommandList(commands.Get(),TRUE); // Preserve all engine context state.
         return true;
     }

@@ -8,6 +8,8 @@
 #include "Lifecycle.h"
 #include "Rendering/MuBridge.h"
 #include "RestoreQueue.h"
+#include <chrono>
+#include <utility>
 
 namespace PNS {
 
@@ -102,44 +104,14 @@ namespace PNS {
     }
 
     void ActorManager::ProcessAllLoaded() {
-        if (!ModuleEnabled() || !SessionActive()) return;
-        logger::debug("ActorManager: Processing all loaded actors...");
-
-        auto& skee = PNS::SKEEInterface::GetSingleton();
-        logger::debug("ActorManager: SKEE available={} (bodyMorph={:p} override={:p})",
-                     skee.IsAvailable(),
-                     (void*)skee.GetBodyMorphInterface(),
-                     (void*)skee.GetOverrideInterface());
-
-        auto* processLists = RE::ProcessLists::GetSingleton();
-        if (!processLists) {
-            logger::debug("ActorManager: ProcessLists is null");
-            return;
-        }
-
-        logger::debug("ActorManager: highActorHandles={}", processLists->highActorHandles.size());
-
-        int count = 0;
-
-        // Process high actors (fully loaded with 3D)
-        for (auto& handle : processLists->highActorHandles) {
-            auto actor = handle.get();
-            if (actor && actor.get()) {
-                ProcessActor(actor.get(), true);
-                count++;
-            }
-        }
-
-        // Also process the player
-        if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-            ProcessActor(player, true);
-            count++;
-        }
-
-        logger::debug("ActorManager: Processed {} actors", count);
+        BeginPoll(true);
     }
 
     void ActorManager::Clear() {
+        pollActors_.clear();
+        pollCleanup_.clear();
+        pollActorCursor_ = pollCleanupCursor_ = 0;
+        pollActive_ = pollForce_ = pollForceAgain_ = false;
         BodyProviders::Clear();
         ClearInstalledLayers();
         std::lock_guard lock(mutex_);
@@ -155,29 +127,58 @@ namespace PNS {
     }
 
     void ActorManager::PollUpdate() {
+        BeginPoll(false);
+    }
+
+    void ActorManager::BeginPoll(bool force) {
         if (!ModuleEnabled() || !SessionActive()) return;
+        if (pollActive_) {
+            // A new interval cannot restart/starve unfinished actors. A forced
+            // event is coalesced into a complete follow-up pass, never lost.
+            pollForceAgain_ = pollForceAgain_ || force;
+            return;
+        }
         auto* processLists = RE::ProcessLists::GetSingleton();
         if (!processLists) return;
-
-        for (auto& handle : processLists->highActorHandles) {
-            auto actor = handle.get();
-            if (actor && actor.get()) {
-                ProcessActor(actor.get());
-            }
+        pollActors_.clear();
+        pollCleanup_.clear();
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (player) pollActors_.push_back(player->GetHandle());
+        for (const auto& handle : processLists->highActorHandles) {
+            if (player && handle == player->GetHandle()) continue;
+            pollActors_.push_back(handle);
         }
-
-        if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-            ProcessActor(player);
-        }
-        std::vector<RE::FormID> unloaded;
         {
             std::lock_guard lock(mutex_);
-            for (const auto& [id, state] : trackedActors_) {
-                auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
-                if (!actor || !actor->Is3DLoaded()) unloaded.push_back(id);
-            }
+            for (const auto& [id, state] : trackedActors_) pollCleanup_.push_back(id);
         }
-        for (const auto id : unloaded) RemoveActor(id);
+        pollActorCursor_ = pollCleanupCursor_ = 0;
+        pollForce_ = force;
+        pollActive_ = true;
+    }
+
+    void ActorManager::TickPoll() {
+        if (!ModuleEnabled() || !SessionActive() || !pollActive_) return;
+        const auto start = std::chrono::steady_clock::now();
+        unsigned processed = 0;
+        while (processed < 16 && (processed == 0 ||
+            std::chrono::steady_clock::now() - start < std::chrono::milliseconds(2))) {
+            if (pollActorCursor_ < pollActors_.size()) {
+                auto actor = pollActors_[pollActorCursor_++].get();
+                if (actor && actor->Is3DLoaded()) ProcessActor(actor.get(), pollForce_);
+            } else if (pollCleanupCursor_ < pollCleanup_.size()) {
+                const auto id = pollCleanup_[pollCleanupCursor_++];
+                auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+                if (!actor || !actor->Is3DLoaded()) RemoveActor(id);
+            } else {
+                pollActive_ = false;
+                pollActors_.clear();
+                pollCleanup_.clear();
+                if (std::exchange(pollForceAgain_, false)) BeginPoll(true);
+                break;
+            }
+            ++processed;
+        }
     }
 
     ActorState& ActorManager::GetOrCreateState(RE::Actor* actor) {

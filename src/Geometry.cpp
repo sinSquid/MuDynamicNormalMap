@@ -106,7 +106,7 @@ namespace Mus {
                 newObjInfo.indicesBlockData.push_back(vertex);
             }
 		}
-		geometries.push_back(GeometriesInfo{ a_geo, newObjInfo });
+		geometries.push_back(GeometriesInfo{ a_geo, std::move(newObjInfo) });
 
 		if (geometries.size() > 1) {
 			if (geometries[mainGeometryIndex].objInfo.indicesBlockData.size() < geometries[geometries.size() - 1].objInfo.indicesBlockData.size())
@@ -116,10 +116,10 @@ namespace Mus {
 			}
 		}
 		else
-			mainInfo = newObjInfo.info;
+			mainInfo = geometries.back().objInfo.info;
 
 		if (Config::GetSingleton().GetGeometryDataTime())
-			PerformanceLog(std::string(__func__) + "::" + newObjInfo.info.name, true, false);
+			PerformanceLog(std::string(__func__) + "::" + geometries.back().objInfo.info.name, true, false);
 
 		return true;
 	}

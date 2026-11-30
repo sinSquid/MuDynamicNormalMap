@@ -1,5 +1,6 @@
 #include "Config.h"
 #include "RuntimeSettingsFiles.h"
+#include "SourceAssetVersion.h"
 
 namespace Mus {
     bool Config::LoadLogging()
@@ -21,6 +22,7 @@ namespace Mus {
             logger::error("Unable to load default/user configuration: {}", error);
             return false;
         }
+        RefreshSourceAssetVersions();
         return true;
     }
 

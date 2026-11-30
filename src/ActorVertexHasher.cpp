@@ -204,19 +204,17 @@ namespace Mus {
                 // A retained future owns its packaged callable. Release the ticket
                 // on invocation exit instead of waiting for that callable to die.
                 auto activeTicket = std::move(ticket);
-				{
+                VertexDetectionCycle cycle;
+                {
                     std::lock_guard lg(actorHashLock);
-                    for (auto it = actorHash.begin(); it != actorHash.end();)
-                    {
-						if (!actorHashFunc(it->first, it->second))
-						{
-                            it = actorHash.erase(it);
-						}
-						else
-                        {
-                            it++;
-						}
-                    }
+                    cycle.Begin(actorHash);
+                }
+                // Each actor's mutable hash state is protected, but registration
+                // on the frame thread need not wait for every other actor too.
+                while (cycle.VisitNext(actorHash, actorHashLock, actorHashFunc))
+                    std::this_thread::yield();
+                {
+                    std::shared_lock lg(actorHashLock);
                     if (Config::GetSingleton().GetActorVertexHasherTime1())
                         PerformanceLog(funcName, true, true, actorHash.size());
                     logger::trace("Check hashes done {}", actorHash.size());

@@ -131,6 +131,7 @@ namespace PNS {
             lastPoll = now;
             ActorManager::GetSingleton().PollUpdate();
         }
+        ActorManager::GetSingleton().TickPoll();
     }
 
     void Shutdown() {

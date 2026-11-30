@@ -23,6 +23,8 @@ struct UpdateTextureSet {
     std::string maskTexturePath;
     float detailStrength = 0.5f;
 };
+std::string assetTag;
+std::string PersistentInputVersions(const UpdateTextureSet&) { return assetTag; }
 """
 main = r"""
 int main() {
@@ -45,6 +47,9 @@ int main() {
     assert(GetHash(original, 42, gpuKey) != GetHash(original, 42, cpuRenderKey));
     assert(GetHash(original, 42, gpuKey) ==
         GetHash(original, 42, RuntimeGenerationSignature(settings, true, immediate)));
+    const auto oldHash = GetHash(original, 42, gpuKey);
+    assetTag = "|assets1|changed|-|-|-";
+    assert(GetHash(original, 42, gpuKey) != oldHash);
 }
 """
 Path(sys.argv[1]).write_text(prefix + function + main, encoding="utf-8")

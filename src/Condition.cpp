@@ -1,5 +1,6 @@
 #include "Condition.h"
 #include "ConditionSyntax.h"
+#include <charconv>
 
 namespace Mus {
 	void ConditionManager::InitialConditionMap()
@@ -147,31 +148,36 @@ namespace Mus {
 			return ConditionType::Error;
 		}
 
-		if (!arguments.empty())
-		{
-			std::vector<std::string> splitted = split(arguments, "|");
-			if (splitted.size() == 1)
-			{
-				item.id = GetHex(splitted[0]);
-				item.arg = splitted[0];
-			}
-			else if (splitted.size() == 2)
-			{
-				item.pluginName = splitted[0];
-				item.id = GetHex(splitted[1]);
-				item.arg = splitted[0];
-			}
-			else if (splitted.size() == 3)
-			{
-				item.pluginName = splitted[0];
-				item.id = GetHex(splitted[1]);
-				item.arg = splitted[2];
-			}
-            else {
-                item.type = ConditionType::Error;
-                return item.type;
-            }
-		}
+        auto invalid = [&]() { return item.type = ConditionType::Error; };
+        if (item.type == ConditionType::None || item.type == ConditionType::IsFemale || item.type == ConditionType::IsChild)
+            return arguments.empty() ? item.type : invalid();
+        if (arguments.empty()) return invalid();
+        if (item.type == ConditionType::HasKeywordEditorID || item.type == ConditionType::HasHeadPartEditorID) {
+            if (arguments.find('|') != std::string::npos) return invalid();
+            item.arg = arguments;
+            return item.type;
+        }
+
+        const auto fields = split(arguments, "|");
+        const bool factionRank = item.type == ConditionType::IsFactionRankGreaterOrEqual ||
+            item.type == ConditionType::IsFactionRankGreaterOrEquel;
+        if (fields.empty() || fields.size() > (factionRank ? 3u : 2u) ||
+            std::count(arguments.begin(), arguments.end(), '|') + 1 != fields.size() ||
+            std::ranges::any_of(fields, [](const auto& field) { return field.empty(); })) return invalid();
+
+        auto id = std::string_view(fields[fields.size() == 1 ? 0 : 1]);
+        if (id.starts_with("0x") || id.starts_with("0X")) id.remove_prefix(2);
+        const auto parsed = std::from_chars(id.data(), id.data() + id.size(), item.id, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != id.data() + id.size() || item.id == 0) return invalid();
+        if (fields.size() >= 2) item.pluginName = fields[0];
+        if (fields.size() == 3) {
+            std::int32_t rank{};
+            const auto& value = fields[2];
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), rank);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || rank < 0) return invalid();
+            item.arg = value;
+        }
+
 		return item.type;
 	}
 

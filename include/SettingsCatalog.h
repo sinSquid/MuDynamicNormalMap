@@ -272,7 +272,7 @@ namespace Mus {
 
     inline bool ParseRuntimeTuningIni(std::istream& stream, const RuntimeTuning& current,
         RuntimeTuning& result, std::string& error, bool loggingOnly = false) {
-        RuntimeTuning candidate = current;
+        RuntimeTuning candidate = loggingOnly ? current : RuntimeTuning{};
         std::string section;
         std::string line;
         const auto trimText = [](std::string_view text) {
@@ -340,7 +340,7 @@ namespace Mus {
         // CPU and GPU generation intentionally use different interpolation and
         // sampling paths. Restart-only settings are normally omitted below, but
         // the selected backend is part of the generated texture's identity.
-        std::string signature = gpuGeneration ? "MuGenerationV6;GPUEnable=1;" : "MuGenerationV5;GPUEnable=0;";
+        std::string signature = gpuGeneration ? "MuGenerationV7;GPUEnable=1;" : "MuGenerationV7;GPUEnable=0;";
         for (const auto& setting : GetSettingsCatalog()) {
             if (setting.policy != ApplyPolicy::Regenerate) continue;
             signature += setting.section; signature += '/'; signature += setting.key;

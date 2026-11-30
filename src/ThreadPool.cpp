@@ -17,11 +17,23 @@ namespace Mus
     {
         std::uint32_t coreCount = std::max(1u, threadSize);
         threadIDs.resize(coreCount);
-        for (std::uint32_t i = 0; i < coreCount; i++) {
-            workers.emplace_back([this, i] {
-                threadIDs[i] = GetCurrentThreadId();
-                workerLoop();
-            });
+        try {
+            workers.reserve(coreCount);
+            for (std::uint32_t i = 0; i < coreCount; i++) {
+                workers.emplace_back([this, i] {
+                    threadIDs[i] = GetCurrentThreadId();
+                    workerLoop();
+                });
+            }
+        } catch (...) {
+            {
+                std::lock_guard lock(queueMutex);
+                stop.store(true);
+            }
+            cv.notify_all();
+            for (auto& worker : workers)
+                if (worker.joinable()) worker.join();
+            throw;
         }
     }
 
