@@ -13,12 +13,18 @@ namespace Mus {
         return ApplyRuntimeTuning(values, error);
     }
 
-    bool Config::LoadConfig() {
+    bool Config::LoadConfig(bool preserveRestartSettings) {
         RuntimeTuning values;
         std::string error;
         const auto folder = std::filesystem::path(GetRuntimeSKSEDirectory());
+        const auto live = GetRuntimeTuning();
         if (!LoadRuntimeSettingsFiles(folder / "MuDynamicNormalMap.ini", folder / "MuDynamicNormalMap_User.ini",
-            *GetRuntimeTuning(), values, error) || !ApplyRuntimeTuning(values, error)) {
+            *live, values, error)) {
+            logger::error("Unable to load default/user configuration: {}", error);
+            return false;
+        }
+        if (preserveRestartSettings) CopyRestartFields(*live, values);
+        if (!ApplyRuntimeTuning(values, error)) {
             logger::error("Unable to load default/user configuration: {}", error);
             return false;
         }

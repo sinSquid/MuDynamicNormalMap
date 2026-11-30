@@ -856,8 +856,17 @@ namespace Mus {
                 return false;
 
 			std::vector<std::uint8_t> buffer(file.stream->totalSize);
-            std::uint64_t readBytes;
-            file.stream->DoRead(buffer.data(), buffer.size(), readBytes);
+            if (buffer.empty()) return false;
+            for (std::size_t offset = 0; offset < buffer.size();) {
+                const auto remaining = buffer.size() - offset;
+                std::uint64_t readBytes = 0;
+                if (file.stream->DoRead(buffer.data() + offset, remaining, readBytes) != RE::BSResource::ErrorCode::kNone ||
+                    readBytes == 0 || readBytes > remaining) {
+                    logger::error("Incomplete DDS read from {}", filePath);
+                    return false;
+                }
+                offset += static_cast<std::size_t>(readBytes);
+            }
 			
 			DirectX::ScratchImage image;
             HRESULT hr = LoadFromDDSMemory(buffer.data(), buffer.size(), DirectX::DDS_FLAGS::DDS_FLAGS_NONE, nullptr, image);

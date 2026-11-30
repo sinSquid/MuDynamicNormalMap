@@ -153,10 +153,15 @@ namespace Mus {
             std::uintptr_t root;
             RE::FormID race;
             std::unordered_set<std::string> names;
+            std::uint64_t epoch = 0;
+            bool finalReconcile = false;
+            std::unordered_set<RE::BSGeometry*> readyGeometries;
+            std::unordered_set<std::string> readyGroups;
         };
         // Automatic retries target only groups not already submitted. Fresh
         // requests invalidate this filter, under updateSlotQueueLock.
         std::unordered_map<RE::FormID, PendingBufferGroups> pendingBufferGroups;
+        std::uint64_t nextBufferRetryEpoch = 0;
         std::optional<RE::FormID> priorityQueuedActor;
         bool prioritizeQueueNextFrame = true;
         mutable std::mutex updateSlotQueueLock;

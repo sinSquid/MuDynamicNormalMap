@@ -586,15 +586,24 @@ namespace Mus {
         const auto race = a_actor->GetRace();
         const auto raceID = race ? race->formID : 0;
         std::unordered_set<std::string> retryOnly;
+        std::unordered_set<RE::BSGeometry*> previousReadyGeometries;
+        std::unordered_set<std::string> previousReadyGroups;
+        bool finalReconcile = false;
         {
             std::lock_guard lock(updateSlotQueueLock);
             const auto found = pendingBufferGroups.find(id);
             if (found != pendingBufferGroups.end()) {
-                if (found->second.root == rootIdentity && found->second.race == raceID) retryOnly = found->second.names;
+                if (found->second.root == rootIdentity && found->second.race == raceID) {
+                    retryOnly = found->second.names;
+                    finalReconcile = found->second.finalReconcile;
+                    previousReadyGeometries = found->second.readyGeometries;
+                    previousReadyGroups = found->second.readyGroups;
+                }
                 else pendingBufferGroups.erase(found);
             }
         }
         std::unordered_set<std::string> unavailableGroups;
+        std::unordered_set<RE::BSGeometry*> readyGeometries;
 		const float detailStrength = Papyrus::ReadDetailStrength(id, condition.DetailStrength);
         const auto saveDetailTexturePath = GetDetailNormalMapPath(a_actor);
         const auto saveOverlayTexturePath = GetOverlayNormalMapPath(a_actor);
@@ -650,6 +659,7 @@ namespace Mus {
                 if (requested && GeometryBuffersPending(geo)) unavailableGroups.insert(textureName);
                 continue;
             }
+            readyGeometries.insert(geo);
 
 			if (requested)
             {
@@ -678,21 +688,37 @@ namespace Mus {
 			}
         }
 
-        const bool retry = !unavailableGroups.empty();
+        const bool buffersPending = !unavailableGroups.empty();
+        const bool retry = buffersPending || !retryOnly.empty();
+        std::unordered_set<std::string> readyGroups;
+        for (const auto& entry : newUpdateSet)
+            if (!unavailableGroups.contains(entry.second.textureName)) readyGroups.insert(entry.second.textureName);
+        const bool contextChanged = readyGeometries != previousReadyGeometries || readyGroups != previousReadyGroups;
         if (retry) {
-            // No live writes during the bounded initial retries. Once they are
-            // exhausted, only incomplete texture groups remain in the retry set.
-            if (geometryRetry.Defer(id, rootIdentity, raceID)) return false;
+            // No live writes during the bounded initial retries. A changed
+            // geometry context refreshes ready groups once; otherwise retry only
+            // the groups not yet acknowledged by the installation callback.
+            const bool fastRetry = geometryRetry.Defer(id, rootIdentity, raceID);
+            if (buffersPending && fastRetry) return false;
             std::erase_if(newUpdateSet, [&](const auto& entry) {
                 return unavailableGroups.contains(entry.second.textureName) ||
-                    (!retryOnly.empty() && !retryOnly.contains(entry.second.textureName));
+                    (!contextChanged && (buffersPending || finalReconcile) &&
+                        !retryOnly.empty() && !retryOnly.contains(entry.second.textureName));
             });
+            // Submission is not completion: preserve ready groups too until
+            // their entire requested membership is installed successfully.
+            for (const auto& entry : newUpdateSet) unavailableGroups.insert(entry.second.textureName);
+            if (unavailableGroups.empty()) {
+                geometryRetry.Forget(id);
+                std::lock_guard lock(updateSlotQueueLock);
+                pendingBufferGroups.erase(id);
+                return true;
+            }
             std::lock_guard lock(updateSlotQueueLock);
-            pendingBufferGroups.insert_or_assign(id, PendingBufferGroups{rootIdentity, raceID, std::move(unavailableGroups)});
+            pendingBufferGroups.insert_or_assign(id, PendingBufferGroups{rootIdentity, raceID, std::move(unavailableGroups),
+                ++nextBufferRetryEpoch, !buffersPending, std::move(readyGeometries), std::move(readyGroups)});
         } else {
-            // Every requested group is now ready. Use this complete snapshot to
-            // rebuild prior groups once too: newly arrived geometry can change
-            // normals across welded boundaries. No missing-only batch precedes it.
+            // No partial retry cycle exists: retain the ordinary request path.
             geometryRetry.Forget(id);
             std::lock_guard lock(updateSlotQueueLock);
             pendingBufferGroups.erase(id);
@@ -739,7 +765,18 @@ namespace Mus {
         // Keep the busy state until the frame-thread completion is consumed.
         auto busyTicket = ActorWorkState::Claim(actorWorkState, a_actorID);
         const auto session = PNS::SessionGeneration();
-        auto func = [this, a_actorID, a_actorName, a_geoData, sourceRoot, session, busyTicket = std::move(busyTicket), a_updateSet = std::move(a_updateSet)]() mutable {
+        std::unordered_map<std::string, std::unordered_set<RE::BSGeometry*>> expectedBufferGroups;
+        std::uint64_t expectedBufferEpoch = 0;
+        {
+            std::lock_guard lock(updateSlotQueueLock);
+            if (const auto pending = pendingBufferGroups.find(a_actorID); pending != pendingBufferGroups.end() &&
+                pending->second.root == reinterpret_cast<std::uintptr_t>(sourceRoot.get())) {
+                expectedBufferEpoch = pending->second.epoch;
+                for (const auto& update : a_updateSet)
+                    expectedBufferGroups[update.second.textureName].insert(update.first);
+            }
+        }
+        auto func = [this, a_actorID, a_actorName, a_geoData, sourceRoot, session, expectedBufferEpoch, expectedBufferGroups = std::move(expectedBufferGroups), busyTicket = std::move(busyTicket), a_updateSet = std::move(a_updateSet)]() mutable {
           // A stored future retains its callable; the frame completion owns busy.
           auto activeTicket = std::move(busyTicket);
           try {
@@ -763,7 +800,7 @@ namespace Mus {
                 return;
             }
 
-            RegisterDelayTask([this, a_actorID, a_actorName, sourceRoot, session, busyTicket = activeTicket, textures = std::move(textures)]() {
+            RegisterDelayTask([this, a_actorID, a_actorName, sourceRoot, session, expectedBufferEpoch, expectedBufferGroups = std::move(expectedBufferGroups), busyTicket = activeTicket, textures = std::move(textures)]() {
                 if (stoppingComputations.load() || session != PNS::SessionGeneration() || !PNS::SessionActive()) return;
                 auto actor = GetFormByID<RE::Actor*>(a_actorID);
                 if (IsInvalidActor(actor))
@@ -827,6 +864,7 @@ namespace Mus {
                     RE::NiSourceTexturePtr debugDiffuse;
                 };
                 std::unordered_map<std::string, PreparedNormal> createdTextures;
+                std::unordered_set<RE::BSGeometry*> installedBufferGeometries;
                 RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) -> RE::BSVisit::BSVisitControl {
                     using Feature = RE::BSShaderMaterial::Feature;
                     if (!geo || geo->name.empty())
@@ -999,9 +1037,29 @@ namespace Mus {
                             debugDiffuse.get(), originalDiffuse.get());
 					ActorVertexHasher::GetSingleton().RegisterCheckTexture(actor, geo);
                     InsertLastNormalMap(a_actorID, found->slot, found->textureName);
+                    if (!expectedBufferGroups.empty() && found->geometry == geo)
+                        installedBufferGeometries.insert(geo);
                     logger::info("{:x}::{}::{} : update object normalmap done", a_actorID, a_actorName, geo->name.c_str());
                     return RE::BSVisit::BSVisitControl::kContinue;
                 });
+                // Only an installed complete group can leave the automatic
+                // buffer retry set; missing GPU results and skipped materials retry.
+                if (!expectedBufferGroups.empty()) {
+                    std::lock_guard lock(updateSlotQueueLock);
+                    const auto pending = pendingBufferGroups.find(a_actorID);
+                    if (pending != pendingBufferGroups.end() &&
+                        pending->second.epoch == expectedBufferEpoch &&
+                        pending->second.root == reinterpret_cast<std::uintptr_t>(sourceRoot.get())) {
+                        for (const auto& [name, members] : expectedBufferGroups)
+                            if (std::ranges::all_of(members, [&](auto geometry) { return installedBufferGeometries.contains(geometry); }))
+                                pending->second.names.erase(name);
+                        if (pending->second.names.empty()) {
+                            pendingBufferGroups.erase(pending);
+                            updateSlotQueue.erase(a_actorID);
+                            geometryRetry.Forget(a_actorID);
+                        }
+                    }
+                }
             });
 
             if (Config::GetSingleton().GetFullUpdateTime())
@@ -1499,7 +1557,7 @@ namespace Mus {
                             return EventResult::kContinue;
                         }
                         const bool debugWasEnabled = Config::GetSingleton().GetDebugTexture();
-                        if (!Mus::Config::GetSingleton().LoadConfig()) {
+                        if (!Mus::Config::GetSingleton().LoadConfig(true)) {
                             RE::SendHUDMessage::ShowHUDMessage("MDNM : Reload failed; check configuration");
                             logger::error("Reload failed: invalid or unreadable configuration");
                             return EventResult::kContinue;

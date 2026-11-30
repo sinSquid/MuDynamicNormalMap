@@ -17,7 +17,7 @@ namespace Mus {
         [[nodiscard]] static Config& GetSingleton();
 
         bool LoadLogging();
-        bool LoadConfig();
+        bool LoadConfig(bool preserveRestartSettings = false);
         bool LoadConfig(std::ifstream& configfile);
         [[nodiscard]] std::shared_ptr<const RuntimeTuning> GetRuntimeTuning() const noexcept { return runtimeTuning.Get(); }
         bool ApplyRuntimeTuning(const RuntimeTuning& values, std::string& error) { return runtimeTuning.Apply(values, error); }
