@@ -92,20 +92,36 @@ namespace Mus {
 				}
 			}
 		}
-		newObjInfo.geometryBlockData.resize((std::size_t)newObjInfo.info.vertexCount * newObjInfo.info.desc.GetSize());
-		std::memcpy(newObjInfo.geometryBlockData.data(), skinPartition->partitions[0].buffData->rawVertexData, sizeof(std::uint8_t) * newObjInfo.info.vertexCount * newObjInfo.info.desc.GetSize());
+        const auto* rawVertices = skinPartition->partitions[0].buffData->rawVertexData;
+        const auto vertexBytes = std::size_t(newObjInfo.info.vertexCount) * newObjInfo.info.desc.GetSize();
+        newObjInfo.geometryBlockData.assign(rawVertices, rawVertices + vertexBytes);
 
+        const auto invalidIndex = [vertexCount = newObjInfo.info.vertexCount](std::uint16_t vertex) {
+            return vertex >= vertexCount;
+        };
+        // Reject a malformed early partition before allocating the entire mesh.
+        std::size_t totalIndices = 0;
+        for (const auto& partition : skinPartition->partitions) {
+            const auto count = std::size_t(partition.triangles) * 3;
+            if (!count) continue;
+            const auto* first = partition.triList;
+            if (!first || std::any_of(first, first + count, invalidIndex))
+                return false;
+            totalIndices += count;
+        }
+        newObjInfo.indicesBlockData.reserve(totalIndices);
 		for (auto& partition : skinPartition->partitions)
 		{
 			const std::size_t indicesCount = (std::size_t)partition.triangles * 3;
-            if (indicesCount && !partition.triList) return false;
-            newObjInfo.indicesBlockData.reserve(newObjInfo.indicesBlockData.size() + indicesCount);
-            for (std::size_t index = 0; index < indicesCount; ++index) {
-                const auto vertex = partition.triList[index];
-                if (vertex >= newObjInfo.info.vertexCount) return false;
-                newObjInfo.indicesBlockData.push_back(vertex);
-            }
+            if (!indicesCount) continue;
+            const auto* first = partition.triList;
+            if (!first) return false;
+            const auto* last = first + indicesCount;
+            newObjInfo.indicesBlockData.insert(newObjInfo.indicesBlockData.end(), first, last);
 		}
+        // Only publish indices validated from the owned snapshot.
+        if (std::any_of(newObjInfo.indicesBlockData.begin(), newObjInfo.indicesBlockData.end(), invalidIndex))
+            return false;
 		geometries.push_back(GeometriesInfo{ a_geo, std::move(newObjInfo) });
 
 		if (geometries.size() > 1) {
@@ -131,6 +147,17 @@ namespace Mus {
 		std::sort(geometries.begin(), geometries.end(), [](const GeometriesInfo& a, const GeometriesInfo& b) {
             return a.objInfo.info.name < b.objInfo.info.name;
         });
+
+        if (geometries.size() > 1) {
+            std::size_t vertexCount = 0, indexCount = 0;
+            for (const auto& geo : geometries) {
+                vertexCount += geo.objInfo.info.vertexCount;
+                indexCount += geo.objInfo.indicesBlockData.size();
+            }
+            vertices.reserve(vertices.size() + vertexCount);
+            uvs.reserve(uvs.size() + vertexCount);
+            indices.reserve(indices.size() + indexCount);
+        }
 
 		for (auto& geo : geometries)
 		{
@@ -215,7 +242,10 @@ namespace Mus {
         // create vertex to face map and edge map
         vertexToFaceMap.clear();
         vertexToFaceMap.resize(vertCount);
-        std::vector<Edge> edges(indices.size());
+        // Boundary welding only connects vertices from different geometries.
+        const bool needBoundary = geometries.size() != 1 || geometries.front().objInfo.vertexStart != 0 ||
+            geometries.front().objInfo.vertexEnd != vertCount;
+        std::vector<std::uint64_t> edges(needBoundary ? indices.size() : 0);
         {
             tp->Execute([&] {
                 tbb::parallel_for(
@@ -229,9 +259,11 @@ namespace Mus {
                             const std::uint32_t i2 = indices[offset + 2];
                             if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
                                 break;
-                            edges[offset + 0] = {i0, i1};
-                            edges[offset + 1] = {i1, i2};
-                            edges[offset + 2] = {i0, i2};
+                            if (needBoundary) {
+                                edges[offset + 0] = UndirectedEdgeKey(i0, i1);
+                                edges[offset + 1] = UndirectedEdgeKey(i1, i2);
+                                edges[offset + 2] = UndirectedEdgeKey(i0, i2);
+                            }
                             vertexToFaceMap[i0].push_back(i);
                             vertexToFaceMap[i1].push_back(i);
                             vertexToFaceMap[i2].push_back(i);
@@ -243,10 +275,9 @@ namespace Mus {
         }
 
         // create boundary map
-        tp->Execute([&] {
-            tbb::parallel_sort(edges);
-        });
-        std::vector<std::uint8_t> isBoundaryVert(vertCount, 0);
+        if (needBoundary)
+            tp->Execute([&] { tbb::parallel_sort(edges); });
+        std::vector<std::uint8_t> isBoundaryVert(needBoundary ? vertCount : 0);
         std::size_t i = 0;
         while (i < edges.size())
         {
@@ -258,8 +289,8 @@ namespace Mus {
 
             if (count == 1)
             {
-                isBoundaryVert[edges[i].v0] = 1;
-                isBoundaryVert[edges[i].v1] = 1;
+                isBoundaryVert[static_cast<std::uint32_t>(edges[i] >> 32)] = 1;
+                isBoundaryVert[static_cast<std::uint32_t>(edges[i])] = 1;
             }
             i += count;
         }
@@ -271,7 +302,7 @@ namespace Mus {
         {
             std::vector<PosEntry> data;
         };
-        std::vector<ThreadLocalBuffer> tpbMap(tp->GetThreadSize());
+        std::vector<ThreadLocalBuffer> tpbMap(needBoundary ? tp->GetThreadSize() : 0);
         {
             if (weldAccuracy)
             {
@@ -285,7 +316,7 @@ namespace Mus {
                             {
                                 pMap[i * 2 + 0] = PosEntry(MakeLowPositionKey(vertices[i]), i);
                                 pMap[i * 2 + 1] = PosEntry(MakeHighPositionKey(vertices[i]), i);
-                                if (isBoundaryVert[i])
+                                if (needBoundary && isBoundaryVert[i])
                                 {
                                     tpbMap[ti].data.emplace_back(MakeLowBoundaryPositionKey(vertices[i]), i);
                                     tpbMap[ti].data.emplace_back(MakeHighBoundaryPositionKey(vertices[i]), i);
@@ -307,7 +338,7 @@ namespace Mus {
                             for (std::size_t i = r.begin(); i != r.end(); ++i)
                             {
                                 pMap[i] = PosEntry(MakePositionKey(vertices[i]), i);
-                                if (isBoundaryVert[i])
+                                if (needBoundary && isBoundaryVert[i])
                                     tpbMap[ti].data.emplace_back(MakeBoundaryPositionKey(vertices[i]), i);
                             }
                         },
@@ -357,11 +388,12 @@ namespace Mus {
                             weldedVertices[i].erase(std::unique(weldedVertices[i].begin(), weldedVertices[i].end()), weldedVertices[i].end());
 
                             DirectX::XMVECTOR pos = emptyVector;
-                            for (const auto& vi : weldedVertices[i])
+                            const auto group = GetWeldedGroup(i);
+                            for (const auto& vi : group)
                             {
                                 pos = DirectX::XMVectorAdd(pos, DirectX::XMLoadFloat3(&vertices_[vi]));
                             }
-                            pos = DirectX::XMVectorScale(pos, 1.0f / weldedVertices[i].size());
+                            pos = DirectX::XMVectorScale(pos, 1.0f / group.size());
                             DirectX::XMStoreFloat3(&vertices[i], pos);
                         }
                     },
@@ -375,11 +407,9 @@ namespace Mus {
 
         if (Config::GetSingleton().GetGeometryDataTime())
             PerformanceLog(std::string(__func__) + "::" + std::to_string(triCount), true, false);
-        
-        CreateFaceData();
     }
 
-	void GeometryData::CreateFaceData()
+	void GeometryData::CreateFaceData(bool withTangents)
     {
 		const std::size_t triCount = indices.size() / 3;
         const std::size_t vertCount = vertices.size();
@@ -387,7 +417,8 @@ namespace Mus {
             PerformanceLog(std::string(__func__) + "::" + std::to_string(triCount), false, false);
 
         faceNormals.resize(triCount);
-        faceTangents.resize(triCount);
+        if (withTangents)
+            faceTangents.resize(triCount);
         {
             tp->Execute([&] {
                 tbb::parallel_for(
@@ -410,10 +441,6 @@ namespace Mus {
                             const DirectX::XMVECTOR v1 = DirectX::XMLoadFloat3(&p1);
                             const DirectX::XMVECTOR v2 = DirectX::XMLoadFloat3(&p2);
 
-                            const DirectX::XMFLOAT2& uv0 = uvs[i0];
-                            const DirectX::XMFLOAT2& uv1 = uvs[i1];
-                            const DirectX::XMFLOAT2& uv2 = uvs[i2];
-
                             // Normal
                             const DirectX::XMVECTOR normalVec = DirectX::XMVector3Normalize(
                                 DirectX::XMVector3Cross(
@@ -421,9 +448,14 @@ namespace Mus {
                                     DirectX::XMVectorSubtract(v2, v0)));
                             DirectX::XMFLOAT3 normal;
                             DirectX::XMStoreFloat3(&normal, normalVec);
-                            faceNormals[i] = {i0, i1, i2, normal};
+                            faceNormals[i] = normal;
 
+                            if (!withTangents)
+                                continue;
                             // Tangent / Bitangent
+                            const DirectX::XMFLOAT2& uv0 = uvs[i0];
+                            const DirectX::XMFLOAT2& uv1 = uvs[i1];
+                            const DirectX::XMFLOAT2& uv2 = uvs[i2];
                             const DirectX::XMVECTOR dp1 = DirectX::XMVectorSubtract(v1, v0);
                             const DirectX::XMVECTOR dp2 = DirectX::XMVectorSubtract(v2, v0);
 
@@ -448,7 +480,7 @@ namespace Mus {
                             DirectX::XMFLOAT3 tangent, bitangent;
                             DirectX::XMStoreFloat3(&tangent, tangentVec);
                             DirectX::XMStoreFloat3(&bitangent, bitangentVec);
-                            faceTangents[i] = {i0, i1, i2, tangent, bitangent};
+                            faceTangents[i] = {tangent, bitangent};
                         }
                     },
                     tbb::auto_partitioner()
@@ -468,6 +500,7 @@ namespace Mus {
         if (vertices.empty() || indices.empty() || vertexToFaceMap.empty())
 			return;
 
+        CreateFaceData(true);
 		mainInfo.hasNormals = true;
 		mainInfo.hasTangents = true;
 		mainInfo.hasBitangents = true;
@@ -508,7 +541,7 @@ namespace Mus {
                         for (const auto& fi : vertexToFaceMap[i])
                         {
                             const auto& fn = faceNormals[fi];
-                            nSelf = DirectX::XMVectorAdd(nSelf, DirectX::XMLoadFloat3(&fn.normal));
+                            nSelf = DirectX::XMVectorAdd(nSelf, DirectX::XMLoadFloat3(&fn));
                         }
                         if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(nSelf)) < floatPrecision)
                             continue;
@@ -518,13 +551,13 @@ namespace Mus {
                         DirectX::XMVECTOR tSum = emptyVector;
                         DirectX::XMVECTOR bSum = emptyVector;
 
-                        for (const auto& link : weldedVertices[i])
+                        for (const auto& link : GetWeldedGroup(i))
                         {
                             if (!smoothAcrossWelds && link != i) continue;
                             for (const auto& fi : vertexToFaceMap[link])
                             {
                                 const auto& fn = faceNormals[fi];
-                                DirectX::XMVECTOR fnVec = DirectX::XMLoadFloat3(&fn.normal);
+                                DirectX::XMVECTOR fnVec = DirectX::XMLoadFloat3(&fn);
                                 float dot = DirectX::XMVectorGetX(DirectX::XMVector3Dot(fnVec, nSelf));
                                 if (allowInvertNormalSmooth)
                                 {
@@ -654,7 +687,7 @@ namespace Mus {
                                 data.localCreatedEdges.reserve(data.indices.size());
                                 std::unordered_map<std::size_t, std::uint32_t> midpointMap;
                                 auto getMidpointIndex = [&](const std::uint32_t i0, const std::uint32_t i1) -> std::uint32_t {
-                                    const auto key = Edge(i0, i1)();
+                                    const auto key = UndirectedEdgeKey(i0, i1);
                                     if (auto it = midpointMap.find(key); it != midpointMap.end())
                                         return it->second;
 
@@ -911,7 +944,6 @@ namespace Mus {
             createVertexToFaceMap();
             if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + subID + "::" + std::to_string(i), true, false);
-            CreateFaceData();
             VertexSmooth(a_strength, a_smoothCount);
         }
 
@@ -940,17 +972,15 @@ namespace Mus {
                         for (std::size_t i = r.begin(); i != r.end(); ++i)
                         {
                             std::unordered_set<std::uint32_t> connectedVertices;
-                            for (const auto& link : weldedVertices[i])
+                            for (const auto& link : GetWeldedGroup(i))
                             {
                                 for (const auto& fi : vertexToFaceMap[link])
                                 {
-                                    const auto& fn = faceNormals[fi];
-                                    if (fn.v0 != link)
-                                        connectedVertices.insert(fn.v0);
-                                    if (fn.v1 != link)
-                                        connectedVertices.insert(fn.v1);
-                                    if (fn.v2 != link)
-                                        connectedVertices.insert(fn.v2);
+                                    const std::size_t first = std::size_t(fi) * 3;
+                                    for (std::size_t corner = first; corner < first + 3; ++corner) {
+                                        if (indices[corner] != link)
+                                            connectedVertices.insert(indices[corner]);
+                                    }
                                 }
                             }
                             if (connectedVertices.empty())
@@ -983,7 +1013,6 @@ namespace Mus {
             doSmooth(inflate);
             if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + std::to_string(vertices.size()) + "::" + std::to_string(i), true, false);
-            CreateFaceData();
         }
 
 		logger::debug("{} : {} vertex smooth done", __func__, vertices.size());
@@ -1010,49 +1039,49 @@ namespace Mus {
                         for (std::size_t i = r.begin(); i != r.end(); ++i)
                         {
                             DirectX::XMVECTOR nSelf = emptyVector;
-                            for (const auto& link : weldedVertices[i])
+                            for (const auto& link : GetWeldedGroup(i))
                             {
                                 for (const auto& fi : vertexToFaceMap[link])
                                 {
-                                    nSelf = DirectX::XMVectorAdd(nSelf, DirectX::XMLoadFloat3(&faceNormals[fi].normal));
+                                    nSelf = DirectX::XMVectorAdd(nSelf, DirectX::XMLoadFloat3(&faceNormals[fi]));
                                 }
                             }
                             if (DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(nSelf)) < floatPrecision)
                                 continue;
                             nSelf = DirectX::XMVector3NormalizeEst(nSelf);
 
-                            std::unordered_set<std::uint32_t> connectedVertices;
+                            std::optional<std::unordered_set<std::uint32_t>> connectedVertices;
                             float dotTotal = 0.0f;
                             std::uint32_t dotCount = 0;
-                            for (const auto& link : weldedVertices[i])
+                            for (const auto& link : GetWeldedGroup(i))
                             {
                                 for (const auto& fi : vertexToFaceMap[link])
                                 {
                                     const auto& fn = faceNormals[fi];
-                                    const float dot = DirectX::XMVectorGetX(DirectX::XMVector3Dot(nSelf, DirectX::XMLoadFloat3(&fn.normal)));
+                                    const float dot = DirectX::XMVectorGetX(DirectX::XMVector3Dot(nSelf, DirectX::XMLoadFloat3(&fn)));
                                     if (dot > maxCos)
                                         continue;
-                                    if (fn.v0 != link)
-                                        connectedVertices.insert(fn.v0);
-                                    if (fn.v1 != link)
-                                        connectedVertices.insert(fn.v1);
-                                    if (fn.v2 != link)
-                                        connectedVertices.insert(fn.v2);
+                                    if (!connectedVertices)
+                                        connectedVertices.emplace();
+                                    const auto first = std::size_t(fi) * 3;
+                                    for (std::size_t corner = first; corner < first + 3; ++corner)
+                                        if (indices[corner] != link)
+                                            connectedVertices->insert(indices[corner]);
                                     dotTotal += dot;
                                     dotCount++;
                                 }
                             }
-                            if (connectedVertices.empty())
+                            if (!connectedVertices || connectedVertices->empty())
                                 continue;
 
                             DirectX::XMVECTOR avgPos = emptyVector;
                             const float avgDot = dotTotal / dotCount;
                             const float strength = SmoothStepRange(avgDot, maxCos, minCos);
-                            for (const auto& cvi : connectedVertices)
+                            for (const auto& cvi : *connectedVertices)
                             {
                                 avgPos = DirectX::XMVectorAdd(avgPos, DirectX::XMLoadFloat3(&tempVertices[cvi]));
                             }
-                            avgPos = DirectX::XMVectorScale(avgPos, 1.0f / connectedVertices.size());
+                            avgPos = DirectX::XMVectorScale(avgPos, 1.0f / connectedVertices->size());
                             const DirectX::XMVECTOR original = DirectX::XMLoadFloat3(&tempVertices[i]);
                             const DirectX::XMVECTOR smoothed = DirectX::XMVectorLerp(original, avgPos, strength);
                             DirectX::XMStoreFloat3(&vertices[i], smoothed);
@@ -1064,12 +1093,12 @@ namespace Mus {
         };
 		for (std::uint32_t i = 1; i <= a_smoothCount; i++)
 		{
+            CreateFaceData(false);
 			if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + std::to_string(vertices.size()) + "::" + std::to_string(i), false, false);
             doSmooth();
 			if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + std::to_string(vertices.size()) + "::" + std::to_string(i), true, false);
-            CreateFaceData();
         }
 	}
 

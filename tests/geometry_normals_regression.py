@@ -5,13 +5,22 @@ from pathlib import Path
 import subprocess
 import sys
 root=Path(__file__).resolve().parents[1]
-source=(subprocess.check_output(['git','show',sys.argv[2]+':src/Geometry.cpp'],cwd=root).decode('utf-8-sig')
-        if len(sys.argv)>2 else (root/'src/Geometry.cpp').read_text(encoding='utf-8-sig'))
-a=source.index('void GeometryData::CreateFaceData()')
+def input_text(path):
+    if len(sys.argv)>2:
+        return subprocess.check_output(['git','show',sys.argv[2]+':'+path],cwd=root).decode('utf-8-sig')
+    return (root/path).read_text(encoding='utf-8-sig')
+
+source=input_text('src/Geometry.cpp')
+header=input_text('include/Geometry.h')
+start=header.index('struct FaceNormal {') if 'struct FaceNormal {' in header else header.index('std::vector<DirectX::XMFLOAT3> faceNormals;')
+weld=header[header.index('std::vector<std::vector<std::uint32_t>> weldedVertices;'):start]
+faces=header[start:header.index('inline bool IsSameGeometry',start)].replace('tbb::concurrent_vector', 'std::vector')
+a=source.index('void GeometryData::CreateFaceData(')
 b=source.index('void GeometryData::Subdivision(',a)
 code=source[a:b]
 prefix=r"""
 #include <DirectXMath.h>
+#include <algorithm>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -37,21 +46,46 @@ struct GeometryData {
     struct Info {bool hasNormals=false,hasTangents=false,hasBitangents=false;std::string name;};
     struct ObjectInfo {Info info;unsigned vertexStart=0,vertexEnd=3,normalStart=0,normalEnd=0,tangentStart=0,tangentEnd=0,bitangentStart=0,bitangentEnd=0;};
     struct Geo{ObjectInfo objInfo;};
-    struct FaceNormal{unsigned i0,i1,i2;DirectX::XMFLOAT3 normal;};
-    struct FaceTangent{unsigned i0,i1,i2;DirectX::XMFLOAT3 tangent,bitangent;};
     Pool pool;Pool* tp=&pool;Info mainInfo;std::vector<Geo> geometries{Geo{}};
     std::vector<DirectX::XMFLOAT3> vertices,normals,tangents,bitangents;
     std::vector<DirectX::XMFLOAT2> uvs;
     std::vector<unsigned> indices;
-    std::vector<std::vector<unsigned>> vertexToFaceMap,weldedVertices;
-    std::vector<FaceNormal> faceNormals;
-    std::vector<FaceTangent> faceTangents;
-    void CreateFaceData();void RecalculateNormals(float);
+    struct PosEntry { unsigned key,index; };
+    bool IsSameGeometry(unsigned a,unsigned b) const { return (a<2)==(b<2); }
+    WELD_AND_FACE_STORAGE
+#ifdef DEFER_FACE_TANGENTS
+    void CreateFaceData(bool);
+#else
+    void CreateFaceData();
+#endif
+    void RecalculateNormals(float);
 };
 """
 suffix=r"""
 static void Check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 int main(){
+    {
+        GeometryData groups;
+        groups.weldedVertices.resize(4);
+        groups.AddWeldVertices({{10,0},{11,1},{12,2},{13,3}});
+        // 0 and 2 only meet in the wider cross-geometry boundary bucket;
+        // 1 and 3 each belong to a single-position group.
+        groups.AddWeldBoundaryVertices({{1,0},{1,2},{2,1},{3,3}});
+        for(unsigned i=0;i<4;++i) {
+            auto& raw=groups.weldedVertices[i];
+            std::sort(raw.begin(),raw.end());
+            raw.erase(std::unique(raw.begin(),raw.end()),raw.end());
+#ifdef IMPLICIT_SELF
+            const auto range=groups.GetWeldedGroup(i);
+            const std::vector<unsigned> actual(range.begin(),range.end());
+            if(i==1||i==3)Check(raw.empty(),"isolated vertex allocated a weld entry");
+#else
+            const auto& actual=raw;
+#endif
+            const auto expected=(i==0||i==2)?std::vector<unsigned>{0,2}:std::vector<unsigned>{i};
+            Check(actual==expected,"boundary-only weld lost the source or a partner");
+        }
+    }
     for(float angle:{0.f,60.f}) for(float uvSign:{1.f,-1.f}) {
         GeometryData geometry;
         geometry.vertices={{0,0,0},{1,0,0},{0,1,0}};
@@ -59,8 +93,24 @@ int main(){
         // The second triangle has zero area and shares two valid vertices.
         geometry.indices={0,1,2,0,0,1};
         geometry.vertexToFaceMap={{0,1},{0,1},{0}};
+#ifdef IMPLICIT_SELF
+        geometry.weldedVertices.resize(3);
+#else
         geometry.weldedVertices={{0},{1},{2}};
-        geometry.CreateFaceData();geometry.RecalculateNormals(angle);
+#endif
+#ifdef DEFER_FACE_TANGENTS
+        geometry.CreateFaceData(false);
+        Check(geometry.faceTangents.empty(),"intermediate pass created tangents");
+        Check(geometry.faceNormals.size()==2,"intermediate pass omitted face normals");
+        // The last deformation must feed the final tangent pass.
+        geometry.vertices[1].x=2.f;
+#else
+        geometry.vertices[1].x=2.f;
+        geometry.CreateFaceData();
+#endif
+        geometry.RecalculateNormals(angle);
+        Check(geometry.faceTangents.size()==2 && std::abs(geometry.faceTangents[0].tangent.x-2.f*uvSign)<.001f,
+            "final tangents did not use the latest vertices");
         Check(geometry.normals.size()==3,"zero smoothing produced no normals");
         for(const auto& normal:geometry.normals){
             Check(std::isfinite(normal.x)&&std::isfinite(normal.y)&&std::isfinite(normal.z),"degenerate face contaminated normal");
@@ -77,4 +127,7 @@ int main(){
     std::cout<<"PASS: actual CreateFaceData/RecalculateNormals, zero-area neighbor, 0/60-degree smoothing, mirrored UV handedness\n";
 }
 """
-Path(sys.argv[1]).write_text(prefix+code+suffix,encoding='utf-8')
+mode = '#define DEFER_FACE_TANGENTS\n' if 'CreateFaceData(bool' in code else ''
+if 'GetWeldedGroup' in weld:
+    mode += '#define IMPLICIT_SELF\n'
+Path(sys.argv[1]).write_text(mode+prefix.replace('WELD_AND_FACE_STORAGE',weld+faces)+code+suffix,encoding='utf-8')

@@ -1,4 +1,5 @@
 #pragma once
+#include "TextureMergeOrder.h"
 
 namespace Mus {
     class GeometryData {
@@ -49,7 +50,7 @@ namespace Mus {
         bool CopyGeometryData(RE::BSGeometry* a_geo);
         void GetGeometryData();
         void PreProcessing(bool weldAccuracy);
-        void CreateFaceData();
+        void CreateFaceData(bool withTangents = true);
         void RecalculateNormals(float a_smoothDegree);
         void Subdivision(std::uint32_t a_subCount, std::uint32_t a_triThreshold, float a_strength, std::uint32_t a_smoothCount, bool weldAccuracy);
         void VertexSmooth(float a_strength, std::uint32_t a_smoothCount);
@@ -71,6 +72,7 @@ namespace Mus {
             RE::BSGeometry* geometry; // for ptr compare only
             ObjectInfo objInfo;
             std::uint64_t hash;
+            TextureMergePriority mergePriority;
         };
         std::vector<GeometriesInfo> geometries;
         std::uint32_t mainGeometryIndex = 0;
@@ -87,18 +89,9 @@ namespace Mus {
             return std::clamp(t * t * (3.0f - 2.0f * t), 0.0f, 1.0f);
         }
 
-        struct Edge {
-            std::uint32_t v0, v1;
-            std::size_t operator()() const {
-                return (static_cast<std::size_t>(std::min(v0, v1)) << 32) | std::max(v0, v1);
-            }
-            bool operator<(const Edge& other) const {
-                return (*this)() < other();
-            }
-            bool operator==(const Edge& other) const {
-                return (*this)() == other();
-            }
-        };
+        static constexpr std::uint64_t UndirectedEdgeKey(std::uint32_t v0, std::uint32_t v1) noexcept {
+            return (static_cast<std::uint64_t>(std::min(v0, v1)) << 32) | std::max(v0, v1);
+        }
 
         struct PositionKey {
             std::int32_t x, y, z;
@@ -175,8 +168,20 @@ namespace Mus {
         }
 
         std::vector<std::vector<std::uint32_t>> weldedVertices;
+        // A vertex with no weld partners has just itself as its logical group.
+        struct WeldedGroup {
+            const std::vector<std::uint32_t>& links;
+            std::uint32_t self;
+            std::size_t size() const { return links.empty() ? 1 : links.size(); }
+            const std::uint32_t* begin() const { return links.empty() ? &self : links.data(); }
+            const std::uint32_t* end() const { return begin() + size(); }
+        };
+        WeldedGroup GetWeldedGroup(std::size_t vertex) const {
+            return {weldedVertices[vertex], static_cast<std::uint32_t>(vertex)};
+        }
         inline bool IsWeldedVertex(const std::uint32_t vi, const std::uint32_t tv) const {
-            return std::find(weldedVertices[vi].cbegin(), weldedVertices[vi].cend(), tv) != weldedVertices[vi].end();
+            const auto group = GetWeldedGroup(vi);
+            return std::find(group.begin(), group.end(), tv) != group.end();
         }
         inline void AddWeldVertices(const std::vector<PosEntry>& entry) {
             if (entry.empty())
@@ -185,6 +190,10 @@ namespace Mus {
             for (std::size_t end = 1; end <= entry.size(); end++) {
                 if (end != entry.size() && entry[end].key == entry[begin].key)
                     continue;
+                if (end - begin == 1) {
+                    begin = end;
+                    continue;
+                }
                 for (std::size_t i = begin; i < end; i++) {
                     const std::uint32_t v0 = entry[i].index;
                     weldedVertices[v0].reserve(weldedVertices[v0].size() + end - begin);
@@ -205,27 +214,23 @@ namespace Mus {
                     continue;
                 for (std::size_t i = begin; i < end; i++) {
                     const std::uint32_t v0 = entry[i].index;
-                    weldedVertices[v0].reserve(weldedVertices[v0].size() + end - begin);
+                    auto& links = weldedVertices[v0];
                     for (std::size_t j = begin; j < end; j++) {
                         const std::uint32_t v1 = entry[j].index;
-                        if (IsSameGeometry(v0, v1))
+                        if (v0 == v1 || IsSameGeometry(v0, v1))
                             continue;
-                        weldedVertices[v0].push_back(v1);
+                        if (links.empty()) links.push_back(v0);
+                        links.push_back(v1);
                     }
                 }
                 begin = end;
             }
         }
 
-        struct FaceNormal {
-            std::uint32_t v0, v1, v2;
-            DirectX::XMFLOAT3 normal;
-        };
-        std::vector<FaceNormal> faceNormals;
+        std::vector<DirectX::XMFLOAT3> faceNormals;
         std::vector<tbb::concurrent_vector<std::uint32_t>> vertexToFaceMap;
 
         struct FaceTangent {
-            std::uint32_t v0, v1, v2;
             DirectX::XMFLOAT3 tangent;
             DirectX::XMFLOAT3 bitangent;
         };

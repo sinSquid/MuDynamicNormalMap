@@ -1,23 +1,76 @@
 #define NOMINMAX
+#define XXH_INLINE_ALL
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include "../include/GPURasterBudget.h"
 #include "../include/GPURasterDispatch.h"
+#include "../include/RasterShaderInterface.h"
 using Microsoft::WRL::ComPtr;
 static void Check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 static void HR(HRESULT hr){Check(SUCCEEDED(hr),"D3D11 failed");}
 struct V3{float x,y,z;};struct V2{float x,y;};
+static std::uint64_t TestRasterPositionInput(const char* declaration, const char* read, Mus::Shader::RasterPositionInput expected) {
+    const std::string shader = std::string(declaration) + R"(
+        cbuffer ConstBuffer : register(b0) { uint parallelRaster : packoffset(c3.x); };
+        RWTexture2D<uint> pixelOwner : register(u1);
+        [numthreads(1,1,1)] void CSMain(uint3 id : SV_DispatchThreadID) {
+            pixelOwner[id.xy] = parallelRaster + (uint)()" + read + "); }";
+    ComPtr<ID3DBlob> bytecode, errors;
+    const HRESULT hr = D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr, "CSMain", "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, &errors);
+    if (FAILED(hr) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer());
+    HR(hr);
+    Mus::Shader::RasterShaderInfo info;
+    const bool valid = Mus::Shader::ReadRasterShaderInfo(bytecode.Get(), info);
+    Check(valid == (expected != Mus::Shader::RasterPositionInput::Incompatible), declaration);
+    if (valid) {
+        Check(info.usesVertexPositions == (expected == Mus::Shader::RasterPositionInput::Required), declaration);
+        Check(info.bytecodeHash == XXH3_64bits(bytecode->GetBufferPointer(), bytecode->GetBufferSize()), declaration);
+    }
+    return info.bytecodeHash;
+}
+static void TestPixelBounds() {
+    std::mt19937 bits(4319);
+    const float limit=0x1p24f;
+    const std::array<float,16> edges{0.f,-0.f,std::numeric_limits<float>::denorm_min(),
+        -std::numeric_limits<float>::denorm_min(),std::nextafter(-3.f,-4.f),std::nextafter(-3.f,-2.f),
+        std::nextafter(5.f,4.f),std::nextafter(5.f,6.f),std::nextafter(limit,0.f),limit,std::nextafter(limit,2*limit),
+        std::nextafter(-limit,0.f),-limit,std::nextafter(-limit,-2*limit),
+        std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity()};
+    for(unsigned i=0;i<50000;++i){
+        const float x=i<edges.size()?edges[i]:std::bit_cast<float>(static_cast<std::uint32_t>(bits()));
+        const float y=static_cast<float>(static_cast<int>(i%19)-9)*.375f;
+        const float dx=x>0.f?-2.25f:2.25f;
+        const DirectX::XMFLOAT2 a{x,y},b{x+dx,y},c{x,y+1.75f};
+        std::uint64_t geometry=1000,batch=1000;
+        bool wide=false;
+        const bool valid=std::abs(a.x)<limit && std::abs(b.x)<limit;
+        const bool accepted=Mus::ReserveGPURasterSamples(a,b,c,1,1,geometry,batch,wide);
+        Check(accepted==valid && !wide,"pixel domain or large-triangle flag changed");
+        std::uint64_t samples=0;
+        if(valid){
+            const auto w=static_cast<int>(std::ceil(std::max(a.x,b.x)))-static_cast<int>(std::floor(std::min(a.x,b.x)))+1;
+            const auto h=static_cast<int>(std::ceil(c.y))-static_cast<int>(std::floor(a.y))+1;
+            samples=static_cast<std::uint64_t>(w*h);
+        }
+        Check(geometry==1000-samples && batch==geometry,"inclusive pixel box differs from floor/ceil");
+    }
+}
 int main(){
+    TestPixelBounds();
     const DirectX::XMFLOAT2 zeroUV{0, 0}, u{3, 0}, v{0, 3};
     {
         auto budget = Mus::RasterGeometrySampleLimit(256, 256), batch = Mus::RasterBatchSampleLimit;
@@ -62,6 +115,16 @@ int main(){
     ComPtr<ID3DBlob> code,error;
     auto hr=D3DCompileFromFile(L"shader/UpdateNormalMap.hlsl",nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,"CSMain","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error);
     if(FAILED(hr)&&error)std::cerr<<static_cast<const char*>(error->GetBufferPointer());HR(hr);
+    using PositionInput = Mus::Shader::RasterPositionInput;
+    Check(Mus::Shader::InspectRasterShader(code.Get()) == PositionInput::Unused, "shipped shader needs positions");
+    const auto first = TestRasterPositionInput("", "0u", PositionInput::Unused);
+    const auto second = TestRasterPositionInput("", "1u", PositionInput::Unused);
+    Check(first != second, "different raster programs without t0 shared a bytecode identity");
+    TestRasterPositionInput("StructuredBuffer<float3> positions : register(t0);", "positions[0].x", PositionInput::Required);
+    TestRasterPositionInput("StructuredBuffer<float4> positions : register(t0);", "positions[0].x", PositionInput::Incompatible);
+    TestRasterPositionInput("Texture2D<float> data : register(t0);", "data.Load(int3(0,0,0))", PositionInput::Incompatible);
+    TestRasterPositionInput("ByteAddressBuffer data : register(t0);", "data.Load(0)", PositionInput::Incompatible);
+    TestRasterPositionInput("tbuffer data : register(t0) { float value; };", "value", PositionInput::Incompatible);
     ComPtr<ID3D11ComputeShader> shader;HR(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader));
     std::mt19937 random(71);unsigned runs=0;
     for(const auto dims:{std::pair{5u,3u},std::pair{64u,32u},std::pair{67u,61u}})for(float shift:{-1.f,0.f,1.f}){
@@ -72,7 +135,7 @@ int main(){
         // Leading degenerate triangle ensures nonzero indicesStart in every run.
         std::array<unsigned,15> indices{0,0,0,0,1,2,0,2,3,4,5,6,4,6,7};
         std::array<ComPtr<ID3D11Buffer>,6> buffers;std::array<ComPtr<ID3D11ShaderResourceView>,6> views;
-        for(unsigned slot=0;slot<6;++slot){
+        for(unsigned slot=1;slot<6;++slot){
             const void* data=slot==1?static_cast<const void*>(uvs.data()):slot==2?static_cast<const void*>(normals.data()):slot==5?static_cast<const void*>(indices.data()):zero.data();
             const unsigned stride=slot==1?8:slot==5?4:12,count=slot==5?15:8;
             D3D11_BUFFER_DESC desc{};desc.ByteWidth=stride*count;desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;desc.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;desc.StructureByteStride=stride;

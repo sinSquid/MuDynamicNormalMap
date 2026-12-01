@@ -23,5 +23,52 @@ int main() {
     next=9;
     for(const auto& chunk:chunks){assert(chunk.indicesStart==next);next=chunk.indicesEnd;assert((chunk.indicesEnd-chunk.indicesStart)/3<=17);}
     assert(next==12297 && PlanGPURasterChunks(0,{},1).empty() && PlanGPURasterChunks(0,faces,0).empty());
+    {
+        constexpr auto last=(std::numeric_limits<std::uint32_t>::max)();
+        unsigned calls=0;
+        auto classify=[&](auto begin,auto end,bool& large){
+            ++calls;
+            assert(begin==last-3 && end==last);
+            large=true;
+            return true;
+        };
+        assert(PlanGPURasterChunks(last-2,1,64,classify).empty());
+        assert(PlanGPURasterChunks(last,0,64,classify).empty());
+        if constexpr(sizeof(std::size_t)>sizeof(std::uint32_t))
+            assert(PlanGPURasterChunks(0,std::size_t(last)+2,64,classify).empty());
+        assert(calls==0);
+        const auto valid=PlanGPURasterChunks(last-3,1,64,classify);
+        assert(calls==1 && valid.size()==1 && valid[0].indicesStart==last-3 && valid[0].indicesEnd==last && valid[0].parallelRaster);
+        const std::uint8_t flag=1;
+        const std::span<const std::uint8_t> one(&flag,1);
+        assert(PlanGPURasterChunks(last-2,one,64).empty());
+        assert(PlanGPURasterChunks(last,one.first(0),64).empty());
+        const auto spanValid=PlanGPURasterChunks(last-3,one,64);
+        assert(spanValid.size()==1 && spanValid[0].indicesEnd==last && spanValid[0].parallelRaster);
+    }
+    for(auto limit:{1u,17u,63u,64u,65u,128u,137u,4096u}){
+        const auto expected=PlanGPURasterChunks(9,faces,limit);
+        std::size_t visited=0;
+        auto planned=PlanGPURasterChunks(9,static_cast<unsigned>(faces.size()),limit,
+            [&](unsigned begin,unsigned end,bool& large){
+                for(auto i=begin;i<end;i+=3){
+                    assert(i==9+visited*3);
+                    large|=faces[visited++]!=0;
+                }
+                return true;
+            });
+        assert(visited==faces.size() && expected.size()==planned.size());
+        for(std::size_t i=0;i<expected.size();++i){
+            assert(expected[i].indicesStart==planned[i].indicesStart && expected[i].indicesEnd==planned[i].indicesEnd &&
+                expected[i].parallelRaster==planned[i].parallelRaster);
+        }
+        visited=0;
+        auto refused=PlanGPURasterChunks(9,static_cast<unsigned>(faces.size()),limit,
+            [&](unsigned begin,unsigned end,bool&){
+                for(auto i=begin;i<end;i+=3)if(++visited==130)return false;
+                return true;
+            });
+        assert(visited==130 && refused.empty());
+    }
     std::cout << "PASS dispatch classification, absolute IDs, full coverage, homogeneous coalescing; mixed case groups 4096 -> 127\n";
 }

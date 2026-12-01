@@ -355,4 +355,21 @@ namespace Mus {
         const TextureCompressionPlan& compression) {
         return RuntimeGenerationSignature(values, gpuGeneration) + TextureCompressionSignature(compression);
     }
+    inline std::string BatchGenerationSignature(const std::shared_ptr<const RuntimeTuning>& tuning,
+        bool gpuGeneration, const TextureCompressionPlan& compression) {
+        struct Entry {
+            std::shared_ptr<const RuntimeTuning> tuning;
+            bool gpuGeneration = false;
+            TextureCompressionPlan compression{};
+            std::string signature;
+        };
+        // One entry per generation worker. Pin the immutable snapshot so an
+        // allocator cannot reuse its address and accidentally match an old key.
+        thread_local Entry last;
+        if (last.tuning != tuning || last.gpuGeneration != gpuGeneration ||
+            last.compression.backend != compression.backend || last.compression.quality != compression.quality) {
+            last = {tuning, gpuGeneration, compression, RuntimeGenerationSignature(*tuning, gpuGeneration, compression)};
+        }
+        return last.signature;
+    }
 }

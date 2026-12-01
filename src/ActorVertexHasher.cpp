@@ -106,20 +106,13 @@ namespace Mus {
 			return false;
         std::lock_guard lg(actorHashLock);
         auto actorIt = actorHash.try_emplace(a_actor->formID).first;
-        auto hashIt = actorIt->second.hash.find(a_geo);
-        if (hashIt != actorIt->second.hash.end())
+        auto [hashIt, inserted] = actorIt->second.hash.try_emplace(a_geo, a_geo);
+        if (!inserted)
         {
-            hashIt->second->SetCheckTexture(false);
-            return hashIt->second->Update(a_geo);
+            hashIt->second.SetCheckTexture(false);
+            return hashIt->second.Update(a_geo);
 		}
-		else
-		{
-            auto newHash = std::make_shared<Hash>(a_geo);
-            newHash->SetCheckTexture(false);
-            newHash->AcceptBaseline();
-            actorIt->second.hash.insert(std::make_pair(a_geo, newHash));
-            logger::debug("{:x} {} {}: registered for ActorVertexHasher", a_actor->formID, a_actor->GetName(), a_geo->name.c_str());
-		}
+        logger::debug("{:x} {} {}: registered for ActorVertexHasher", a_actor->formID, a_actor->GetName(), a_geo->name.c_str());
         return true;
     }
 	bool ActorVertexHasher::RegisterCheckTexture(RE::Actor* a_actor, RE::BSGeometry* a_geo)
@@ -133,7 +126,7 @@ namespace Mus {
         auto hashIt = actorIt->second.hash.find(a_geo);
         if (hashIt == actorIt->second.hash.end())
             return false;
-        hashIt->second->SetCheckTexture(true);
+        hashIt->second.SetCheckTexture(true);
         return true;
 	}
 
@@ -262,7 +255,11 @@ namespace Mus {
 
 		auto& data = scan.hash;
         bool interrupted = false;
-        std::unordered_set<RE::BSGeometry*> existGeometries;
+        if (++scan.scanID == 0) {
+            for (auto& entry : data) entry.second.lastSeenScan = 0;
+            ++scan.scanID;
+        }
+        std::size_t seen = 0;
 		auto root = a_actor->loadedData->data3D;
 		RE::BSVisit::TraverseScenegraphGeometries(root.get(), [&](RE::BSGeometry* geo) -> RE::BSVisit::BSVisitControl {
 			using Feature = RE::BSShaderMaterial::Feature;
@@ -278,9 +275,12 @@ namespace Mus {
             if (!CanDetectGeometry(geo)) return RE::BSVisit::BSVisitControl::kContinue;
             // A live shape whose CPU buffers are temporarily unavailable must
             // remain registered so the next detection pass can retry it.
-            existGeometries.insert(geo);
-			if (found->second->Update(geo)) {
-                auto& hash = *found->second;
+            auto& hash = found->second;
+            if (hash.lastSeenScan != scan.scanID) {
+                hash.lastSeenScan = scan.scanID;
+                ++seen;
+            }
+            if (hash.Update(geo)) {
                 if (hash.GetHash() != hash.GetOldHash()) scan.refreshPending = true;
                 if (hash.IsChangedTexture()) {
                     hash.SetCheckTexture(false);
@@ -292,13 +292,8 @@ namespace Mus {
 
 		// Only a complete traversal can establish that a registered shape disappeared.
         if (interrupted || IsBlocked(a_actor->formID)) return false;
-        for (auto it = data.begin(); it != data.end();)
-		{
-			if (existGeometries.find(it->first) == existGeometries.end())
-				it = data.erase(it);
-			else
-				it++;
-        }
+        if (seen != data.size())
+            std::erase_if(data, [&](const auto& entry) { return entry.second.lastSeenScan != scan.scanID; });
 
 		if (Config::GetSingleton().GetActorVertexHasherTime2())
 			PerformanceLog(std::string(__func__), true, false);
@@ -324,29 +319,47 @@ namespace Mus {
         if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || !desc.HasFlag(RE::BSGraphics::Vertex::VF_UV) || !desc.GetSize())
             return false;
 
-        Reset();
+        const void* prefix = nullptr;
+        std::size_t prefixSize = 0;
         if (const RE::BSDynamicTriShape* dynamicTriShape = a_geo->AsDynamicTriShape(); dynamicTriShape)
         {
-            if (Config::GetSingleton().GetRealtimeDetectHead() == 1)
+            const auto headMode = Config::GetSingleton().GetRealtimeDetectHead();
+            if (headMode == 1)
             {
                 const auto morphData = GeometryData::GetMorphExtraData(a_geo);
                 if (morphData && morphData->vertexData && vertexCount <= morphData->modelVertexCount)
                 {
                     // FOD storage is allocated with modelVertexCount, not the
                     // currently displayed shape's vertex count.
-                    Update(morphData->vertexData, sizeof(RE::NiPoint3) * vertexCount);
+                    prefix = morphData->vertexData;
+                    prefixSize = sizeof(RE::NiPoint3) * vertexCount;
                 }
             }
-            else if (Config::GetSingleton().GetRealtimeDetectHead() == 2)
+            else if (headMode == 2)
             {
                 const auto* dynamicData = dynamicTriShape->GetDynamicTrishapeRuntimeData().dynamicData;
-                if (dynamicData) Update(dynamicData, sizeof(DirectX::XMVECTOR) * vertexCount);
+                prefix = dynamicData;
+                prefixSize = sizeof(DirectX::XMVECTOR) * vertexCount;
             }
             else
                 return false;
         }
-        Update(buffer->rawVertexData, sizeof(std::uint8_t) * vertexCount * desc.GetSize());
-        GetNewHash();
+        const auto rawSize = std::size_t(vertexCount) * desc.GetSize();
+        std::size_t nextHash;
+        if (prefix) {
+            if (!stream) {
+                stream.reset(XXH3_createState());
+                if (!stream) return false;
+            }
+            XXH3_64bits_reset(stream.get());
+            XXH3_64bits_update(stream.get(), prefix, prefixSize);
+            XXH3_64bits_update(stream.get(), buffer->rawVertexData, rawSize);
+            nextHash = XXH3_64bits_digest(stream.get());
+        } else {
+            nextHash = XXH3_64bits(buffer->rawVertexData, rawSize);
+        }
+        oldHashValue = hashValue;
+        hashValue = nextHash;
         if (isCheckTexture)
             isCheckTexture = CheckTexture(a_geo);
         return true;

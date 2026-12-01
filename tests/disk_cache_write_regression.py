@@ -27,7 +27,9 @@ s = s.replace('    void GetDesc(D3D11_TEXTURE2D_DESC* out) const { *out=desc; }'
 s = s.replace('''            auto* bytes=static_cast<const char*>(data[mip].pSysMem);
             out->value->mips.emplace_back(bytes,bytes+data[mip].SysMemPitch*std::max(1u,desc->Height>>mip));''', '''            if(data) {
                 auto* bytes=static_cast<const char*>(data[mip].pSysMem);
-                out->value->mips.emplace_back(bytes,bytes+data[mip].SysMemPitch*std::max(1u,desc->Height>>mip));
+                const auto height=std::max(1u,desc->Height>>mip);
+                const auto rows=desc->Format==DXGI_FORMAT_R8G8B8A8_UNORM?height:(height+3)/4;
+                out->value->mips.emplace_back(bytes,bytes+data[mip].SysMemPitch*rows);
             } else out->value->mips.emplace_back(std::max(1u,desc->Width>>mip)*4*std::max(1u,desc->Height>>mip),0);''')
 s = s.replace('namespace Shader { struct ShaderManager {', r'''
 namespace Microsoft::WRL { template<class T> using ComPtr=FakePointer; }
@@ -45,7 +47,11 @@ struct MapGuard{
     FakeTexture* texture;unsigned mip;
     MapGuard(Context*,FakeTexture* value,unsigned level,D3D11_MAP):texture(value),mip(level){if(mapHook)mapHook();}
     bool IsValid()const{return !failMap;}HRESULT GetHR()const{return E_FAIL;}
-    unsigned GetRowPitch()const{return std::max(1u,texture->desc.Width>>mip)*4;}
+    unsigned GetRowPitch()const{
+        const auto height=std::max(1u,texture->desc.Height>>mip);
+        const auto rows=texture->desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM?height:(height+3)/4;
+        return static_cast<unsigned>(texture->mips[mip].size()/rows);
+    }
     template<class T>T* Get(){return reinterpret_cast<T*>(texture->mips[mip].data());}
 };
 struct ShaderManager {''')
@@ -78,6 +84,29 @@ TextureResourcePtr MakeInput(std::uint64_t hash,char tag){
 int main(int argc,char** argv){
     Check(argc==2,"supply isolated fixture directory");
     NormalMapStore store;store.folder=argv[1];fs::create_directories(store.folder);
+    WriteEntry(store,29,'L',true);
+    Check(!store.GetDiskCache(29),"legacy metadata reused a possibly position-dependent image");
+    store.CreateDiskCache(29,MakeInput(29,'S'));
+    NormalMapStore reopened;reopened.folder=store.folder;
+    CheckTag(reopened.GetDiskCache(29),'S');
+    for (auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC7_UNORM}) {
+        const std::uint64_t key=1000+format;
+        auto input=MakeInput(key,'P');
+        auto& texture=*input->normalmapTexture2D.Get();
+        texture.desc.Width=7; texture.desc.Height=9; texture.desc.MipLevels=3; texture.desc.Format=format;
+        auto& view=input->normalmapShaderResourceView->srv;
+        view.Format=format; view.Texture2D.MipLevels=3;
+        texture.mips.resize(3);
+        for(unsigned level=0;level<3;++level){
+            const auto height=std::max(1u,9u>>level);
+            const auto rows=format==DXGI_FORMAT_R8G8B8A8_UNORM?height:(height+3)/4;
+            auto& bytes=texture.mips[level]; bytes.resize(64*rows);
+            for(std::size_t i=0;i<bytes.size();++i) bytes[i]=static_cast<char>((17*i+level)&255);
+        }
+        store.CreateDiskCache(key,input);
+        auto loaded=reopened.GetDiskCache(key);
+        Check(loaded && loaded->normalmapTexture2D->mips==texture.mips,"padded mip readback changed");
+    }
     for(unsigned mode=0;mode<4;++mode){
         Config::GetSingleton().clear=false;Config::GetSingleton().enabled=true;
         const auto hash=30+mode;

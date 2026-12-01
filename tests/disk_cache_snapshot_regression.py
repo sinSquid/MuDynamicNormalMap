@@ -121,6 +121,8 @@ struct Config {
     bool GetClearDiskCache()const{return clear.load();}
 };
 template<class T> struct DiskWriteQueue {
+    std::uint64_t writingHash=0; bool active=false;
+    bool IsWriting(std::uint64_t hash) const {return active && writingHash==hash;}
     void PauseAndDiscard(){} void Resume(){}
     void Submit(std::uint64_t,T,std::uint64_t){} // Publication tested; asynchronous writes are unrelated.
 };
@@ -155,7 +157,7 @@ struct NormalMapStore {
 };
 '''.replace("INFO", info).replace("BUDGET", budget)
 suffix = r'''
-void WriteEntry(NormalMapStore& store,std::uint64_t hash,char tag) {
+void WriteEntry(NormalMapStore& store,std::uint64_t hash,char tag,bool legacy=false) {
     std::lock_guard transaction(store.diskIOLock);
     NormalMapStore::DiskCacheInfo info;
     info.componentHashes={hash};info.mipLevels=2;info.rowPitch={16,8};
@@ -167,6 +169,7 @@ void WriteEntry(NormalMapStore& store,std::uint64_t hash,char tag) {
     std::ofstream meta(store.GetCacheFileName(hash,-1),std::ios::binary|std::ios::trunc);
     auto write=[&](const auto& value){meta.write(reinterpret_cast<const char*>(&value),sizeof(value));};
     std::uint32_t count=1;std::size_t pitches=2;
+    if(!legacy)write(NormalMapStore::DiskCacheInfo::formatTag);
     write(count);write(hash);write(info.mipLevels);write(pitches);
     for(auto pitch:info.rowPitch)write(pitch);
     auto& d=info.texDesc;
@@ -224,6 +227,24 @@ int main(int argc,char** argv) {
     CheckTag(store.GetDiskCache(7),'B');createHook={};
     Check(d3dUnlocked,"disk lock held during D3D creation");
     Check(store.diskReadBytes==0,"successful read reservation leaked");
+
+    // While a different transaction owns the disk, session-only metadata
+    // can rule out a miss. A known entry still needs the locked snapshot.
+    Config::GetSingleton().clear=true;
+    std::unique_lock transaction(store.diskIOLock);
+    store.diskWriter.active=true;store.diskWriter.writingHash=7;
+    auto beingReplaced=store.diskCacheInfoMap.extract(7);
+    auto miss=std::async(std::launch::async,[&]{return store.GetDiskCache(100000);});
+    const bool skippedIO=miss.wait_for(2s)==std::future_status::ready;
+    auto hit=std::async(std::launch::async,[&]{return store.GetDiskCache(7);});
+    const bool waitsForWriter=hit.wait_for(30ms)==std::future_status::timeout;
+    { std::lock_guard metadata(store.diskCacheLock);store.diskCacheInfoMap.insert(std::move(beingReplaced)); }
+    transaction.unlock();
+    Check(skippedIO && !miss.get(),"unrelated disk transaction stalled a session-only miss");
+    CheckTag(hit.get(),'B');
+    Check(waitsForWriter,"session-only miss skipped its own active writer");
+    store.diskWriter.active=false;
+    Config::GetSingleton().clear=false;
 
     fs::resize_file(store.GetCacheFileName(7,1),1);
     const auto beforeDecode=decodeCalls.load();

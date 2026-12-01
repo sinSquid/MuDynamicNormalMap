@@ -17,7 +17,6 @@ cbuffer ConstBuffer : register(b0)
     uint parallelRaster;
 };
 
-StructuredBuffer<float3> vertices   : register(t0); // a_data->vertices
 StructuredBuffer<float2> uvs        : register(t1); // a_data->uvs
 StructuredBuffer<float3> normals    : register(t2); // a_data->normals
 StructuredBuffer<float3> tangent    : register(t3); // a_data->tangent
@@ -81,9 +80,6 @@ void CSMain(uint3 threadID : SV_DispatchThreadID)
 
     if (i0 >= vertexEnd || i1 >= vertexEnd || i2 >= vertexEnd)
         return;
-    //float3 v0 = vertices[i0];
-    //float3 v1 = vertices[i1];
-    //float3 v2 = vertices[i2];
 
     float2 uv0 = uvs[i0];
     float2 uv1 = uvs[i1];

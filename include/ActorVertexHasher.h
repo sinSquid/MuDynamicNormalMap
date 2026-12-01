@@ -25,46 +25,33 @@ namespace Mus {
         void ResetRegistrations(); // Called on the frame thread after detection has drained.
 
 		class Hash {
-		private:
-            XXH3_state_t* state = nullptr;
-			void Init() {
-				state = XXH3_createState();
-				Reset();
-			}
 		public:
-			Hash() {
-				Init();
-			}
-			Hash(RE::BSGeometry* a_geo) {
-				Init();
+            std::uint64_t lastSeenScan = 0;
+			explicit Hash(RE::BSGeometry* a_geo) {
 				Update(a_geo);
+                oldHashValue = hashValue;
 			}
-			~Hash() { XXH3_freeState(state); }
 			bool Update(RE::BSGeometry* a_geo);
 			bool CheckTexture(RE::BSGeometry* a_geo);
-            void Update(const void* input, std::size_t len) { XXH3_64bits_update(state, input, len); }
-            void Reset() { XXH3_64bits_reset(state); }
-			std::size_t GetNewHash() { 
-				oldHashValue = hashValue;
-				hashValue = XXH3_64bits_digest(state);
-				return hashValue;
-			}
 			std::size_t GetHash() const { return hashValue; }
 			std::size_t GetOldHash() const { return oldHashValue; }
-            void AcceptBaseline() { oldHashValue = hashValue; }
             void SetCheckTexture(bool isCheck) { isCheckTexture = isCheck; }
             bool IsChangedTexture() const { return isCheckTexture && !isMDNMTexture; }
 		private:
+            struct FreeState {
+                void operator()(XXH3_state_t* state) const noexcept { XXH3_freeState(state); }
+            };
+            std::unique_ptr<XXH3_state_t, FreeState> stream;
 			std::size_t hashValue = 0;
 			std::size_t oldHashValue = 0;
             bool isCheckTexture = false;
             bool isMDNMTexture = false;
 		};
-		typedef std::shared_ptr<Hash> HashPtr;
-		typedef std::unordered_map<RE::BSGeometry*, HashPtr> GeometryHash;
+		using GeometryHash = std::unordered_map<RE::BSGeometry*, Hash>;
 
 		struct GeometryHashData {
 			GeometryHash hash;
+            std::uint64_t scanID = 0;
 			bool refreshPending = false; // Survives interrupted scans until the refresh is queued.
 		};
 

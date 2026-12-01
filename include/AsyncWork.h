@@ -1,9 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,42 +49,62 @@ namespace Mus {
     // Callbacks are detached under the lock and invoked by the caller without it.
     class FrameTaskQueue {
     public:
+        struct ReadyBatch {
+            std::array<std::function<void()>, 4> callbacks;
+            std::size_t count = 0;
+
+            void DiscardFirst(std::size_t completed) noexcept {
+                if (!completed) return;
+                const auto remaining = count - completed;
+                for (std::size_t i = 0; i < remaining; ++i)
+                    callbacks[i] = std::move(callbacks[i + completed]);
+                while (count > remaining) callbacks[--count] = nullptr;
+            }
+        };
+
         void Enqueue(std::int16_t delay, std::function<void()> callback,
             std::optional<std::uint32_t> refreshActor = std::nullopt) {
             std::lock_guard lock(mutex);
             const auto ticks = delay > 0 ? static_cast<std::uint64_t>(delay) : 0;
             auto& batch = pending[frame + ticks + 1];
             if (refreshActor && !batch.refreshActors.insert(*refreshActor).second) return;
-            try { batch.callbacks.push_back(std::move(callback)); }
+            try {
+                auto& entry = batch.callbacks.emplace_back();
+                entry.callback = std::move(callback);
+                entry.refreshActor = refreshActor;
+            }
             catch (...) {
                 if (refreshActor) batch.refreshActors.erase(*refreshActor);
                 throw;
             }
         }
 
-        std::vector<std::function<void()>> TakeReady() {
-            std::vector<std::function<void()>> ready;
+        void TakeReady(ReadyBatch& ready) {
             std::lock_guard lock(mutex);
             ++frame;
-            const auto end = pending.upper_bound(frame);
-            std::size_t count = 0;
-            for (auto it = pending.begin(); it != end; ++it)
-                count += it->second.callbacks.size();
-            ready.reserve(count);
-            for (auto it = pending.begin(); it != end; ++it) {
-                auto& callbacks = it->second.callbacks;
-                ready.insert(ready.end(), std::make_move_iterator(callbacks.begin()),
-                    std::make_move_iterator(callbacks.end()));
+            auto it = pending.begin();
+            while (ready.count < ready.callbacks.size() && it != pending.end() && it->first <= frame) {
+                auto& batch = it->second;
+                if (!batch.callbacks.empty()) {
+                    auto& entry = batch.callbacks.front();
+                    ready.callbacks[ready.count++] = std::move(entry.callback);
+                    if (entry.refreshActor) batch.refreshActors.erase(*entry.refreshActor);
+                    batch.callbacks.pop_front();
+                }
+                if (batch.callbacks.empty())
+                    it = pending.erase(it);
             }
-            pending.erase(pending.begin(), end);
-            return ready;
         }
 
     private:
         std::mutex mutex;
         std::uint64_t frame = 0;
         struct Batch {
-            std::vector<std::function<void()>> callbacks;
+            struct Entry {
+                std::function<void()> callback;
+                std::optional<std::uint32_t> refreshActor;
+            };
+            std::list<Entry> callbacks;
             std::unordered_set<std::uint32_t> refreshActors;
         };
         std::map<std::uint64_t, Batch> pending;

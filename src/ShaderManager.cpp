@@ -1,5 +1,4 @@
 #include "ShaderManager.h"
-#include <d3d11shader.h>
 
 namespace Mus {
 	namespace Shader {
@@ -224,37 +223,24 @@ namespace Mus {
             return string2wstring(file);
 		}
 
-        static bool IsCompatibleComputeShader(std::string_view name, ID3DBlob* bytecode)
+        static bool IsCompatibleComputeShader(std::string_view name, ID3DBlob* bytecode, RasterShaderInfo& rasterInfo)
         {
-            if (name != "updatenormalmap") return true;
-            Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
-            D3D11_SHADER_INPUT_BIND_DESC owner{};
-            D3D11_SHADER_VARIABLE_DESC parallel{};
-            if (bytecode &&
-                SUCCEEDED(D3DReflect(bytecode->GetBufferPointer(), bytecode->GetBufferSize(),
-                    __uuidof(ID3D11ShaderReflection), reinterpret_cast<void**>(reflection.GetAddressOf()))) &&
-                SUCCEEDED(reflection->GetResourceBindingDescByName("pixelOwner", &owner)) &&
-                owner.Type == D3D_SIT_UAV_RWTYPED && owner.BindPoint == 1 &&
-                owner.ReturnType == D3D_RETURN_TYPE_UINT && owner.Dimension == D3D_SRV_DIMENSION_TEXTURE2D &&
-                SUCCEEDED(reflection->GetConstantBufferByName("ConstBuffer")->GetVariableByName("parallelRaster")->GetDesc(&parallel)) &&
-                parallel.StartOffset == 48 && parallel.Size == sizeof(UINT) && (parallel.uFlags & D3D_SVF_USED)) {
-                return true;
-            }
+            if (name != "updatenormalmap" || ReadRasterShaderInfo(bytecode, rasterInfo)) return true;
             logger::error("UpdateNormalMap shader has an incompatible raster interface. Install the HLSL and CSO from this build.");
             return false;
         }
 
-		ShaderManager::ComputeShader ShaderManager::CreateComputeShader(ID3D11Device* device, std::string shaderName)
+		ShaderManager::LoadedComputeShader ShaderManager::CreateComputeShader(ID3D11Device* device, std::string shaderName)
 		{
 			std::string shaderName_ = lowLetter(shaderName);
 			if (auto found = computeShaders.find(shaderName_); found != computeShaders.end())
 				return found->second;
 			if (failedList.find(shaderName_) != failedList.end())
-				return nullptr;
-			ComputeShader newShader = nullptr;
+				return {};
+			LoadedComputeShader newShader;
 			Blob csBlob = nullptr;
-			if (LoadComputeShaderFile(device, GetShaderFilePath(shaderName, false, ShaderType::Compute), &newShader, csBlob) &&
-                IsCompatibleComputeShader(shaderName_, csBlob.Get()))
+			if (LoadComputeShaderFile(device, GetShaderFilePath(shaderName, false, ShaderType::Compute), &newShader.shader, csBlob) &&
+                IsCompatibleComputeShader(shaderName_, csBlob.Get(), newShader.rasterInfo))
 			{
 				computeShaders[shaderName_] = newShader;
 				logger::info("Compile shader done : {}", shaderName);
@@ -263,8 +249,8 @@ namespace Mus {
 				return newShader;
 			}
 			logger::warn("Failed to compile shader for {}. so try to load latest compiled shader...", shaderName);
-			if (LoadCompiledComputeShader(device, GetShaderFilePath(shaderName, true, ShaderType::Compute), &newShader, csBlob) &&
-                IsCompatibleComputeShader(shaderName_, csBlob.Get()))
+			if (LoadCompiledComputeShader(device, GetShaderFilePath(shaderName, true, ShaderType::Compute), &newShader.shader, csBlob) &&
+                IsCompatibleComputeShader(shaderName_, csBlob.Get(), newShader.rasterInfo))
 			{
 				computeShaders[shaderName_] = newShader;
 				logger::info("Loaded latest compiled shader : {}", shaderName);
@@ -272,8 +258,8 @@ namespace Mus {
 				return newShader;
 			}
 			RE::DebugMessageBox("Mu Dynamic NormalMap could not load the shader. See MuDynamicNormalMap.log for details.");
-			failedList.emplace(shaderName);
-			return nullptr;
+			failedList.emplace(shaderName_);
+			return {};
 		}
 		ShaderManager::VertexShader ShaderManager::CreateVertexShader(ID3D11Device* device, std::string shaderName)
 		{
@@ -336,12 +322,12 @@ namespace Mus {
 			return nullptr;
 		}
 
-		ShaderManager::ComputeShader ShaderManager::GetComputeShader(ID3D11Device* device, std::string shaderName)
+		ShaderManager::ComputeShader ShaderManager::GetComputeShader(ID3D11Device* device, std::string shaderName,
+            RasterShaderInfo* rasterInfo)
 		{
-			shaderName = lowLetter(shaderName);
-			if (auto found = computeShaders.find(shaderName); found != computeShaders.end())
-				return found->second;
-			return CreateComputeShader(device, shaderName);
+			auto loaded = CreateComputeShader(device, std::move(shaderName));
+			if (rasterInfo) *rasterInfo = loaded.rasterInfo;
+			return loaded.shader;
 		}
 		ShaderManager::VertexShader ShaderManager::GetVertexShader(ID3D11Device* device, std::string shaderName)
 		{

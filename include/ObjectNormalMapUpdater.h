@@ -1,6 +1,8 @@
 #pragma once
 #include <future>
 #include "TextureCompressionPlan.h"
+#include "TextureMergeOrder.h"
+#include "RasterShaderInterface.h"
 
 namespace Mus {
     class Ref {
@@ -64,6 +66,7 @@ namespace Mus {
 			bool existResource = false;
 			bool diskCache = false;
 			std::uint64_t hash = 0;
+            TextureMergePriority mergePriority;
 			bSlot slot;
 			RE::BSGeometry* geometry = nullptr; //for ptr compare only 
 			std::string geoName = "";
@@ -121,6 +124,7 @@ namespace Mus {
         const std::string_view GenerateMipsShaderName = "GenerateMips";
 
 		Shader::ShaderManager::ComputeShader updateNormalMapShader[2] = {nullptr, nullptr};
+        Shader::RasterShaderInfo rasterShaderInfo[2]{};
         Shader::ShaderManager::ComputeShader mergeTexture[2] = {nullptr, nullptr};
         Shader::ShaderManager::ComputeShader bleedTexture[2] = {nullptr, nullptr};
         Shader::ShaderManager::ComputeShader generateMips[2] = {nullptr, nullptr};
@@ -268,18 +272,14 @@ namespace Mus {
             void Backup(ID3D11DeviceContext* context) override {
                 context->CSGetShader(&shader, nullptr, 0);
                 context->CSGetConstantBuffers(0, 1, &constBuffer);
-                context->CSGetShaderResources(0, 1, &vertexSRV);
-                context->CSGetShaderResources(1, 1, &uvSRV);
-                context->CSGetShaderResources(2, 1, &normalSRV);
-                context->CSGetShaderResources(3, 1, &tangentSRV);
-                context->CSGetShaderResources(4, 1, &bitangentSRV);
-                context->CSGetShaderResources(5, 1, &indicesSRV);
-                context->CSGetShaderResources(6, 1, &srcSRV);
-                context->CSGetShaderResources(7, 1, &detailSRV);
-                context->CSGetShaderResources(8, 1, &overlaySRV);
-                context->CSGetShaderResources(9, 1, &maskSRV);
-                context->CSGetUnorderedAccessViews(0, 1, &dstUAV);
-                context->CSGetUnorderedAccessViews(1, 1, &ownerUAV);
+                ID3D11ShaderResourceView* inputs[inputCount]{};
+                context->CSGetShaderResources(0, inputCount, inputs);
+                for (UINT i = 0; i < inputCount; ++i)
+                    savedInputs[i].Attach(inputs[i]);
+                ID3D11UnorderedAccessView* outputs[2]{};
+                context->CSGetUnorderedAccessViews(0, 2, outputs);
+                dstUAV.Attach(outputs[0]);
+                ownerUAV.Attach(outputs[1]);
                 context->CSGetSamplers(0, 1, &samplerState);
                 Unbind(context);
             }
@@ -287,47 +287,33 @@ namespace Mus {
                 Unbind(context);
                 context->CSSetShader(shader.Get(), nullptr, 0);
                 context->CSSetConstantBuffers(0, 1, constBuffer.GetAddressOf());
-                context->CSSetShaderResources(0, 1, vertexSRV.GetAddressOf());
-                context->CSSetShaderResources(1, 1, uvSRV.GetAddressOf());
-                context->CSSetShaderResources(2, 1, normalSRV.GetAddressOf());
-                context->CSSetShaderResources(3, 1, tangentSRV.GetAddressOf());
-                context->CSSetShaderResources(4, 1, bitangentSRV.GetAddressOf());
-                context->CSSetShaderResources(5, 1, indicesSRV.GetAddressOf());
-                context->CSSetShaderResources(6, 1, srcSRV.GetAddressOf());
-                context->CSSetShaderResources(7, 1, detailSRV.GetAddressOf());
-                context->CSSetShaderResources(8, 1, overlaySRV.GetAddressOf());
-                context->CSSetShaderResources(9, 1, maskSRV.GetAddressOf());
-                context->CSSetUnorderedAccessViews(0, 1, dstUAV.GetAddressOf(), nullptr);
-                context->CSSetUnorderedAccessViews(1, 1, ownerUAV.GetAddressOf(), nullptr);
+                ID3D11ShaderResourceView* inputs[inputCount];
+                for (UINT i = 0; i < inputCount; ++i)
+                    inputs[i] = savedInputs[i].Get();
+                context->CSSetShaderResources(0, inputCount, inputs);
+                ID3D11UnorderedAccessView* outputs[]{dstUAV.Get(), ownerUAV.Get()};
+                context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
                 context->CSSetSamplers(0, 1, samplerState.GetAddressOf());
             }
 
         private:
             void Unbind(ID3D11DeviceContext* context) {
                 ID3D11Buffer* emptyBuffer[1] = {nullptr};
-                ID3D11ShaderResourceView* emptySRV[10] = {nullptr};
+                ID3D11ShaderResourceView* emptySRV[inputCount]{};
                 ID3D11UnorderedAccessView* emptyUAV[2] = {nullptr, nullptr};
                 ID3D11SamplerState* emptySamplerState[1] = {nullptr};
 
                 context->CSSetShader(nullptr, nullptr, 0);
                 context->CSSetConstantBuffers(0, 1, emptyBuffer);
-                context->CSSetShaderResources(0, 10, emptySRV);
+                context->CSSetShaderResources(0, inputCount, emptySRV);
                 context->CSSetUnorderedAccessViews(0, 2, emptyUAV, nullptr);
                 context->CSSetSamplers(0, 1, emptySamplerState);
             }
 
             Shader::ShaderManager::ComputeShader shader;
             Microsoft::WRL::ComPtr<ID3D11Buffer> constBuffer;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> vertexSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uvSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> normalSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> tangentSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> bitangentSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> indicesSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srcSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> detailSRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> overlaySRV;
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> maskSRV;
+            static constexpr UINT inputCount = 10;
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> savedInputs[inputCount];
             Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> dstUAV;
             Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> ownerUAV;
             Microsoft::WRL::ComPtr<ID3D11SamplerState> samplerState;
@@ -406,7 +392,9 @@ namespace Mus {
 
 		bool IsDetailNormalMap(const std::string& a_normalMapPath);
         using GeometryIndex = std::unordered_map<RE::BSGeometry*, GeometryData::GeometriesInfo*>;
-        GeometryIndex LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature);
+        static void SetRasterCacheKeys(const GeometryData& data, const UpdateSet& updates,
+            const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo& raster);
+        GeometryIndex LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster = nullptr);
 
 		DirectX::XMVECTOR SlerpVector(const DirectX::XMVECTOR& a, const DirectX::XMVECTOR& b, const float& t);
         bool CreateConstBuffer(ID3D11Device* device, UINT byteWidth, Microsoft::WRL::ComPtr<ID3D11Buffer>& bufferOut);
@@ -416,8 +404,8 @@ namespace Mus {
 		bool CopySubresourceFromBuffer(ID3D11Device* device, ID3D11DeviceContext* context, std::vector<std::uint8_t>& buffer, UINT rowPitch, UINT mipLevel, ID3D11Texture2D* dstTexture);
 		bool CopySubresourceFromBuffer(ID3D11Device* device, ID3D11DeviceContext* context, std::vector<std::vector<std::uint8_t>>& buffer, std::vector<UINT>& rowPitch, ID3D11Texture2D* dstTexture);
 
-		void PostProcessing(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas, UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression);
-        void PostProcessingGPU(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas, UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression);
+        void PostProcessing(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas,
+            UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration);
 
 		bool MergeTexture(ID3D11Device* device, ID3D11DeviceContext* context, TextureResourceDataPtr& rsourceData, ID3D11Texture2D* dstTex, ID3D11Texture2D* srcTex);
         bool MergeTextureGPU(ID3D11Device* device, ID3D11DeviceContext* context, TextureResourceDataPtr& resourceData, ID3D11UnorderedAccessView* dstUAV, ID3D11Texture2D* dstTex, ID3D11ShaderResourceView* srcSRV);
@@ -432,8 +420,7 @@ namespace Mus {
 		
 
 		struct GeometryResourceData {
-			Microsoft::WRL::ComPtr<ID3D11Buffer> vertexBuffer = nullptr;
-			Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> vertexSRV = nullptr;
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> positionSRV;
 			Microsoft::WRL::ComPtr<ID3D11Buffer> uvBuffer = nullptr;
 			Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uvSRV = nullptr;
 			Microsoft::WRL::ComPtr<ID3D11Buffer> normalBuffer = nullptr;

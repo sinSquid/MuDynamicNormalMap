@@ -28,6 +28,8 @@ def body(source, name):
             "return BeforeTextureMerge(geometryByIdentity.at(a.first)->objInfo.vertexCount(), geometryByIdentity.at(a.first)->hash, geometryByIdentity.at(b.first)->objInfo.vertexCount(), geometryByIdentity.at(b.first)->hash);")
     # Signature construction is tested separately. Preserve the same deterministic
     # hash service for old two-argument and new batch-signature call sites.
+    extracted = extracted.replace("const std::string& generationSignature, const Shader::RasterShaderInfo* raster)",
+                                 "const std::string& generationSignature = {}, const Shader::RasterShaderInfo* raster = nullptr)", 1)
     return extracted.replace("const std::string& generationSignature)",
                              "const std::string& generationSignature = std::string{})", 1)
 
@@ -38,7 +40,9 @@ prefix = r"""
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -52,12 +56,15 @@ namespace logger {
 struct GeometryData {
     struct GeometriesInfo {
         RE::BSGeometry* geometry;
-        struct Info { unsigned count; unsigned vertexCount() const { return count; } } objInfo;
+        struct Info { unsigned count, vertexStart{}, vertexEnd{}, indicesStart{}, indicesEnd{}; unsigned vertexCount() const { return count; } } objInfo;
         std::uint64_t hash;
+        Mus::TextureMergePriority mergePriority;
     };
     std::vector<GeometriesInfo> geometries;
+    std::vector<std::array<float,3>> vertices;
 };
 using GeometryDataPtr = std::shared_ptr<GeometryData>;
+namespace Shader { struct RasterShaderInfo { std::uint64_t bytecodeHash; bool usesVertexPositions; }; }
 using GeometryIndex = std::unordered_map<RE::BSGeometry*, GeometryData::GeometriesInfo*>;
 struct UpdateTextureSet {
     unsigned slot;
@@ -65,6 +72,14 @@ struct UpdateTextureSet {
     bool operator==(const UpdateTextureSet&) const = default;
 };
 using UpdateSet = std::vector<std::pair<RE::BSGeometry*, UpdateTextureSet>>;
+std::vector<std::size_t> rasterHashBytes;
+std::uint64_t XXH3_64bits(const void* bytes, std::size_t size) {
+    rasterHashBytes.push_back(size);
+    auto input = static_cast<const unsigned char*>(bytes);
+    std::uint64_t hash = 14695981039346656037ull;
+    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ input[i]) * 1099511628211ull;
+    return hash;
+}
 struct TextureResource { std::vector<std::uint64_t> componentHashes; };
 using TextureResourcePtr = std::shared_ptr<TextureResource>;
 struct NormalMapResult {
@@ -74,6 +89,7 @@ struct NormalMapResult {
     TextureResourcePtr texture;
     std::uint64_t hash = 0;
     bool existResource = false, diskCache = false;
+    Mus::TextureMergePriority mergePriority;
     bool operator==(const NormalMapResult&) const = default;
 };
 using UpdateResult = std::vector<NormalMapResult>;
@@ -172,6 +188,8 @@ int main() {
                 "remaining generation uses first geometry identity", seed);
         }
         Check(ua == ub, "remaining updates/order", seed);
+        for (std::size_t i = initial.size(); i < ra.size(); ++i)
+            ra[i].mergePriority.materialAndGeometry = ra[i].hash;
         Check(ra == rb, "cache results/order/aliases", seed);
         Check(ma == mb, "merged geometries", seed);
         Check(calls == store.calls, "cache lookup sequence", seed);
@@ -212,10 +230,37 @@ int main() {
         for (const auto& result : results)
             Check(result.texture == store.cache.at(components.front()), "cache alias representative differs", 12000);
     } while (std::next_permutation(permutation.begin(), permutation.end()));
-    std::cout << "PASS: 12000 complete-body differential cases plus equal-size cache permutations; result-producing cases="
+    // Only one mesh needs an image; 63 others contribute to the shared weld/position context.
+    std::array<RE::BSGeometry, 64> weldGroup;
+    for (bool positions : {false, true}) for (bool hasOutput : {false, true}) {
+        auto data = std::make_shared<GeometryData>();
+        for (unsigned i = 0; i < weldGroup.size(); ++i)
+            data->geometries.push_back({&weldGroup[i], {3, i*3, i*3+3, i*3, i*3+3}, i+1});
+        data->vertices.resize(3*weldGroup.size());
+        UpdateSet updates{{hasOutput ? &weldGroup.back() : nullptr, setting}};
+        UpdateResult results; ResourceDatas resources; MergedTextureGeometries merged;
+        Shader::RasterShaderInfo shader{19, positions};
+        rasterHashBytes.clear();
+        Optimized(7, data, updates, merged, resources, results, {}, &shader);
+        const auto vertexBytes = sizeof(data->vertices.front());
+        std::vector<std::size_t> expected;
+        if (hasOutput) {
+            if (positions) expected = {data->vertices.size()*vertexBytes, 3*vertexBytes, 8*sizeof(std::uint64_t)};
+            else expected = {3*sizeof(std::uint64_t)};
+        }
+        Check(rasterHashBytes == expected, "raster hashing exceeded output and batch inputs", 12001);
+        for (unsigned i=0; i+1<weldGroup.size(); ++i)
+            Check(data->geometries[i].hash == i+1, "weld-only geometry hash changed", 12001);
+    }
+    std::cout << "PASS: 12000 complete-body differential cases plus cache permutations and weld-only context; result-producing cases="
               << populatedResults << "; cache lookups=" << totalCalls << '\n';
 }
 """
 order = (root / "include/TextureMergeOrder.h").read_text(encoding="utf-8-sig")
-Path(sys.argv[1]).write_text(order + "\nusing Mus::BeforeTextureMerge;\n" + prefix + body(old, "Baseline") + body(new, "Optimized") + suffix, encoding="utf-8")
+hashes = (root / "include/GeometryContentHash.h").read_text(encoding="utf-8-sig")
+raster_keys = hashes[hashes.index("inline std::uint64_t RasterShaderComponentHash("):hashes.index("inline std::uint64_t GeometryContentHash(")]
+prepare = new[new.index("void ObjectNormalMapUpdater::SetRasterCacheKeys("):new.index("ObjectNormalMapUpdater::GeometryIndex ObjectNormalMapUpdater::LoadCacheResource(")]
+Path(sys.argv[1]).write_text(order + "\nusing Mus::BeforeTextureMerge;\n" + prefix + raster_keys +
+    prepare.replace("ObjectNormalMapUpdater::SetRasterCacheKeys", "SetRasterCacheKeys", 1) +
+    body(old, "Baseline") + body(new, "Optimized") + suffix, encoding="utf-8")
 print(f"Generated differential harness against {baseline}")

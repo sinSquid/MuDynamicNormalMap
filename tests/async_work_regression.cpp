@@ -1,11 +1,22 @@
 #include "../include/AsyncWork.h"
 #include <cassert>
+#include <cstdlib>
+#include <new>
 #include <stdexcept>
 #include <thread>
 
+static thread_local bool rejectAllocations = false;
+void* operator new(std::size_t n) {
+    if (!rejectAllocations) if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
 static void Pump(Mus::FrameTaskQueue& queue) {
-    auto ready = queue.TakeReady();
-    for (auto& callback : ready) callback();
+    Mus::FrameTaskQueue::ReadyBatch ready;
+    queue.TakeReady(ready);
+    for (std::size_t i = 0; i < ready.count; ++i) ready.callbacks[i]();
 }
 
 int main() {
@@ -37,13 +48,63 @@ int main() {
     }
     for (tick = 1; tick <= 101; ++tick) Pump(queue);
     assert(hits == 5);
-    assert(queue.TakeReady().empty());
+    Mus::FrameTaskQueue::ReadyBatch ready;
+    queue.TakeReady(ready);
+    assert(!ready.count);
+
+    // A full frame slice advances the clock. A partial time-budgeted slice stays
+    // ahead of both the overdue batch tail and newly queued completion work.
+    {
+        Mus::FrameTaskQueue backlog;
+        std::vector<int> order;
+        order.reserve(1002);
+        for (int i = 0; i < 1000; ++i)
+            backlog.Enqueue(0, [&, i] { order.push_back(i); });
+        backlog.Enqueue(1, [&] { order.push_back(1000); });
+        rejectAllocations = true;
+        backlog.TakeReady(ready);
+        assert(ready.count == 4);
+        ready.callbacks[0]();
+        ready.DiscardFirst(1); // simulate the time budget expiring
+        rejectAllocations = false;
+        backlog.Enqueue(0, [&] { order.push_back(1001); });
+        rejectAllocations = true;
+        for (int frame = 0; order.size() < 1002 && frame < 260; ++frame) {
+            backlog.TakeReady(ready);
+            assert(ready.count > 0 && ready.count <= 4);
+            for (std::size_t i = 0; i < ready.count; ++i) ready.callbacks[i]();
+            ready.DiscardFirst(ready.count);
+        }
+        rejectAllocations = false;
+        assert(order.size() == 1002);
+        for (int i = 0; i < 1002; ++i) assert(order[i] == i);
+    }
 
     // Reentrant enqueue must not deadlock or execute in the current snapshot.
     int nested = 0;
     queue.Enqueue(0, [&] { ++nested; queue.Enqueue(0, [&] { ++nested; }); });
     Pump(queue); assert(nested == 1);
     Pump(queue); assert(nested == 2);
+
+    // The last capture may enqueue work from its destructor, including when
+    // allocation of the original callback's queue node fails.
+    {
+        Mus::FrameTaskQueue callbacks;
+        callbacks.Enqueue(0, [] {});
+        int cleanupCalls = 0;
+        auto owner = std::shared_ptr<int>(&cleanupCalls, [&](int* calls) {
+            rejectAllocations = false;
+            callbacks.Enqueue(0, [calls] { ++*calls; });
+        });
+        std::function<void()> original = [owner = std::move(owner)] {};
+        rejectAllocations = true;
+        try { callbacks.Enqueue(0, std::move(original)); }
+        catch (const std::bad_alloc&) {}
+        rejectAllocations = false;
+        Pump(callbacks);
+        Pump(callbacks);
+        assert(cleanupCalls == 1);
+    }
 
     // Concurrent producers and a concurrent consumer: no lost/duplicate work.
     constexpr int producers = 8, perProducer = 2000;
@@ -64,7 +125,7 @@ int main() {
     }
     for (auto& worker : workers) worker.join();
     done = true; consumer.join();
-    for (int i = 0; i < 5; ++i) Pump(queue);
+    for (int i = 0; completed != producers * perProducer && i < producers * perProducer / 4 + 5; ++i) Pump(queue);
     assert(completed == producers * perProducer);
     for (const auto& count : visited) assert(count == 1);
 

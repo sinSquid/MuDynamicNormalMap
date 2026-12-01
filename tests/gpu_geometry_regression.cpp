@@ -50,6 +50,21 @@ static void TestMathAndHash() {
     std::swap(indices[1], indices[2]); Check(hash() != original, "topology change cache collision"); std::swap(indices[1], indices[2]);
     for (auto& index : indices) index += 17;
     Check(hash(17) == original, "unrelated geometry batch offset changed cache key");
+
+    std::array<float, 18> positions{};
+    auto positionKey = [&](std::uint64_t shader, unsigned vertex, unsigned index) {
+        return Mus::RasterPositionComponentHash(original, shader, XXH3_64bits(positions.data(), sizeof(positions)),
+            vertex, vertex + 3, index, index + 3);
+    };
+    const auto key = positionKey(1, 0, 0);
+    Check(key != original && key == positionKey(1, 0, 0), "position-aware key namespace or repeatability");
+    Check(key != positionKey(2, 0, 0), "different position shader reused old output");
+    Check(key != positionKey(1, 3, 0) && key != positionKey(1, 0, 3), "component ranges share a key");
+    positions[0] = 1.f;
+    Check(key != positionKey(1, 0, 0), "translated shape reused a cached position-dependent texture");
+    positions[0] = 0.f;
+    positions[17] = 1.f;
+    Check(key != positionKey(1, 0, 0), "change elsewhere in the visible position buffer was ignored");
 }
 static void TestCopy(ID3D11Device* device, ID3D11DeviceContext* context, DXGI_FORMAT format, unsigned blockBytes) {
     const bool compressed = format != DXGI_FORMAT_R8G8B8A8_UNORM;

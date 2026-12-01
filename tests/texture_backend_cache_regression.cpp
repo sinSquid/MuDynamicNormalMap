@@ -1,11 +1,40 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <thread>
 #include "../include/SettingsCatalog.h"
 #include "../include/NormalMath.h"
 #include <cassert>
 
 int main() {
+    Mus::RuntimeTuningStore store;
+    const auto original = store.Get();
+    auto edited = *original;
+    edited.DetailStrength = 0.625f;
+    std::string error;
+    assert(store.Apply(edited, error));
+    const auto changed = store.Get();
+    assert(original != changed && original->DetailStrength != changed->DetailStrength);
+    for (bool gpuBackend : {false, true}) {
+        for (int requested : {-1, 0, 1, 2}) for (int quality : {0, 1, 3}) {
+            for (bool secondDevice : {false, true}) for (bool immediate : {false, true}) {
+                const auto plan = Mus::SelectTextureCompression(requested, quality, secondDevice, immediate);
+                for (const auto& snapshot : {original, original, changed, changed, original})
+                    assert(Mus::BatchGenerationSignature(snapshot, gpuBackend, plan) ==
+                           Mus::RuntimeGenerationSignature(*snapshot, gpuBackend, plan));
+            }
+        }
+    }
+    const Mus::TextureCompressionPlan uncompressed{Mus::TextureCompressionBackend::None, 1};
+    std::thread worker([&] {
+        for (int i = 0; i < 500; ++i) {
+            const auto settings = store.Get();
+            assert(Mus::BatchGenerationSignature(settings, true, uncompressed) ==
+                   Mus::RuntimeGenerationSignature(*settings, true, uncompressed));
+        }
+    });
+    for (int i = 0; i < 100; ++i) assert(store.Apply(i % 2 ? *original : *changed, error));
+    worker.join();
     Mus::RuntimeTuning gpu, cpu;
     gpu.GPUEnable = true;
     cpu = gpu;

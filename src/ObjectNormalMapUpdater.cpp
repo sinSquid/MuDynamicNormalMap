@@ -4,6 +4,7 @@
 #include "CPURasterTiles.h"
 #include "GPURasterBudget.h"
 #include "GPURasterDispatch.h"
+#include "GeometryContentHash.h"
 #include "TextureMergeOrder.h"
 #include <array>
 #include <bit>
@@ -256,7 +257,7 @@ namespace Mus {
                     continue;
 
                 Shader::ShaderManager::GetSingleton().ResetShader();
-                if (updateNormalMapShader[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, UpdateNormalMapShaderName.data()); !updateNormalMapShader[i])
+                if (updateNormalMapShader[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, UpdateNormalMapShaderName.data(), &rasterShaderInfo[i]); !updateNormalMapShader[i])
                     continue;
                 if (mergeTexture[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, MergeTextureShaderName.data()); !mergeTexture[i])
                     continue;
@@ -272,197 +273,151 @@ namespace Mus {
 		return true;
 	}
 
-	ObjectNormalMapUpdater::GeometryIndex ObjectNormalMapUpdater::LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature)
+    void ObjectNormalMapUpdater::SetRasterCacheKeys(const GeometryData& data, const UpdateSet& updates,
+        const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo& raster)
+    {
+        const auto vertices = std::span(data.vertices);
+        const auto positionsHash = raster.usesVertexPositions ? XXH3_64bits(vertices.data(), vertices.size_bytes()) : 0;
+        for (const auto& update : updates) {
+            auto& geometry = *geometryByIdentity.at(update.first);
+            const auto legacyHash = geometry.mergePriority.materialAndGeometry;
+            if (!raster.usesVertexPositions) {
+                geometry.hash = RasterShaderComponentHash(legacyHash, raster.bytecodeHash);
+                continue;
+            }
+            const auto& info = geometry.objInfo;
+            const auto local = vertices.subspan(info.vertexStart, info.vertexCount());
+            geometry.mergePriority.localPositions = XXH3_64bits(local.data(), local.size_bytes());
+            geometry.mergePriority.firstIndex = info.indicesStart;
+            geometry.hash = RasterPositionComponentHash(legacyHash, raster.bytecodeHash, positionsHash,
+                info.vertexStart, info.vertexEnd, info.indicesStart, info.indicesEnd);
+        }
+    }
+
+	ObjectNormalMapUpdater::GeometryIndex ObjectNormalMapUpdater::LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster)
 	{
+        constexpr auto functionName = __func__;
         // Geometry storage stays fixed throughout this batch. Retain the first
         // duplicate identity, exactly as the previous find_if lookups did.
         GeometryIndex geometryByIdentity;
         geometryByIdentity.reserve(a_data->geometries.size());
         for (auto& geometry : a_data->geometries)
             geometryByIdentity.try_emplace(geometry.geometry, &geometry);
-        const auto findGeometry = [&](RE::BSGeometry* identity) -> GeometryData::GeometriesInfo* {
-            const auto found = geometryByIdentity.find(identity);
-            return found == geometryByIdentity.end() ? nullptr : found->second;
-        };
+        // Fold duplicate update identities in input order before stable compaction.
+        std::erase_if(a_updateSet, [&](const auto& update) {
+            auto found = geometryByIdentity.find(update.first);
+            if (found == geometryByIdentity.end()) {
+                logger::error("{}::{:x} : Geometry {} not found in data", functionName, a_actorID, update.second.geometryName);
+                return true;
+            }
+            auto& geometry = *found->second;
+            geometry.hash = GetHash(update.second, geometry.hash, generationSignature);
+            geometry.mergePriority.materialAndGeometry = geometry.hash;
+            return false;
+        });
+        if (raster && !a_updateSet.empty()) SetRasterCacheKeys(*a_data, a_updateSet, geometryByIdentity, *raster);
 
-		//hash update with geo hash + texture hash
-        for (auto it = a_updateSet.begin(); it != a_updateSet.end();)
-        {
-			const auto found = findGeometry(it->first);
-			if (!found)
-			{
-                logger::error("{}::{:x} : Geometry {} not found in data", __func__, a_actorID, it->second.geometryName);
-				it = a_updateSet.erase(it);
-				continue;
-			}
-            found->hash = GetHash(it->second, found->hash, generationSignature);
-            it++;
-		}
-
-		//find texture from cache
         std::sort(a_updateSet.begin(), a_updateSet.end(), [&](const auto& a, const auto& b) {
             const auto* first = geometryByIdentity.at(a.first);
             const auto* second = geometryByIdentity.at(b.first);
-            return BeforeTextureMerge(first->objInfo.vertexCount(), first->hash,
-                second->objInfo.vertexCount(), second->hash);
+            return BeforeTextureMerge(first->objInfo.vertexCount(), first->mergePriority,
+                second->objInfo.vertexCount(), second->mergePriority);
         });
-        // Snapshot complete groups before cache hits erase entries from the update set.
-        std::unordered_map<std::string, std::vector<std::uint64_t>> expectedComponents;
+        struct TextureGroup {
+            std::vector<std::uint64_t> componentHashes;
+            std::optional<std::size_t> representative;
+        };
+        std::unordered_map<std::string, TextureGroup> groups;
         for (const auto& update : a_updateSet)
-        {
-            const auto geometry = findGeometry(update.first);
-            if (geometry)
-                expectedComponents[update.second.textureName].push_back(geometry->hash);
-        }
-        for (auto& [name, hashes] : expectedComponents)
-        {
+            groups[update.second.textureName].componentHashes.push_back(geometryByIdentity.at(update.first)->hash);
+        for (auto& [name, group] : groups) {
+            auto& hashes = group.componentHashes;
             std::sort(hashes.begin(), hashes.end());
             hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
         }
-        std::unordered_set<std::string> cachedTextureNames;
-        for (auto it = a_updateSet.begin(); it != a_updateSet.end();)
-        {
-            const auto found = findGeometry(it->first);
-            if (!found)
-            {
-                logger::error("{}::{:x} : Geometry {} not found in data", __func__, a_actorID, it->second.geometryName);
-                it++;
-                continue;
-            }
-            if (cachedTextureNames.contains(it->second.textureName))
-            {
-                it++;
-                continue;
-            }
 
-            TextureResourcePtr textureResource = nullptr;
+        const auto appendCached = [&](const auto& update, const auto& geometry, TextureResourcePtr texture, bool diskCache) {
+            const auto& settings = update.second;
+            NormalMapResult result;
+            result.slot = settings.slot;
+            result.geometry = update.first;
+            result.vertexCount = geometry.objInfo.vertexCount();
+            result.geoName = settings.geometryName;
+            result.texturePath = settings.srcTexturePath.empty() ? settings.detailTexturePath : settings.srcTexturePath;
+            result.textureName = settings.textureName;
+            result.texture = std::move(texture);
+            result.hash = geometry.hash;
+            result.mergePriority = geometry.mergePriority;
+            result.existResource = true;
+            result.diskCache = diskCache;
+            results.push_back(std::move(result));
+            auto data = std::make_shared<TextureResourceData>();
+            data->textureName = settings.textureName;
+            resourceDatas.push_back(std::move(data));
+        };
+
+        const auto initialSize = results.size();
+        std::erase_if(a_updateSet, [&](const auto& update) {
+            const auto& settings = update.second;
+            auto& group = groups.at(settings.textureName);
+            if (group.representative) return false;
+            const auto& geometry = *geometryByIdentity.at(update.first);
             bool diskCache = false;
-            NormalMapStore::GetSingleton().GetResource(found->hash, textureResource, diskCache);
-            if (!textureResource)
-            {
-                it++;
-                continue;
+            TextureResourcePtr texture;
+            NormalMapStore::GetSingleton().GetResource(geometry.hash, texture, diskCache);
+            if (!texture) return false;
+            if (texture->componentHashes != group.componentHashes) {
+                logger::info("{}::{:x}::{} : Found exist resource from {} ({:x}), but components differ. so skip", functionName, a_actorID,
+                    settings.geometryName, (diskCache ? "disk cache" : "GPU"), geometry.hash);
+                return false;
             }
-            if (textureResource->componentHashes != expectedComponents.at(it->second.textureName))
-            {
-                logger::info("{}::{:x}::{} : Found exist resource from {} ({:x}), but components differ. so skip", __func__, a_actorID,
-                             it->second.geometryName, (diskCache ? "disk cache" : "GPU"), found->hash);
-                it++;
-                continue;
+            logger::info("{}::{:x}::{} : Found exist resource from {} ({:x})", functionName, a_actorID, settings.geometryName,
+                (diskCache ? "disk cache" : "GPU"), geometry.hash);
+            group.representative = results.size();
+            appendCached(update, geometry, std::move(texture), diskCache);
+            return true;
+        });
+
+        // Normal CPU/GPU batches start empty. Only caller-supplied results can
+        // introduce two cached representatives for the same texture name.
+        if (initialSize) {
+            for (auto& result : results) {
+                if (!result.existResource) continue;
+                auto match = std::find_if(results.begin(), results.end(), [&](const auto& other) {
+                    return other.existResource && other.geometry != result.geometry && other.textureName == result.textureName;
+                });
+                if (match == results.end()) continue;
+                const bool preferResult = result.diskCache == match->diskCache
+                    ? result.vertexCount >= match->vertexCount : !result.diskCache;
+                auto& source = preferResult ? result : *match;
+                auto& destination = preferResult ? *match : result;
+                destination.diskCache = source.diskCache;
+                destination.texture = source.texture;
+                logger::info("{}::{:x}::{} : Use share resource {:x}", functionName, a_actorID, destination.geoName, source.hash);
             }
-
-            logger::info("{}::{:x}::{} : Found exist resource from {} ({:x})", __func__, a_actorID, it->second.geometryName, (diskCache ? "disk cache" : "GPU"), found->hash);
-            NormalMapResult newNormalMapResult;
-            newNormalMapResult.slot = it->second.slot;
-            newNormalMapResult.geometry = it->first;
-            newNormalMapResult.vertexCount = found->objInfo.vertexCount();
-            newNormalMapResult.geoName = it->second.geometryName;
-            newNormalMapResult.texturePath = it->second.srcTexturePath.empty() ? it->second.detailTexturePath : it->second.srcTexturePath;
-            newNormalMapResult.textureName = it->second.textureName;
-            newNormalMapResult.texture = textureResource;
-            newNormalMapResult.hash = found->hash;
-            newNormalMapResult.existResource = true;
-            newNormalMapResult.diskCache = diskCache;
-            results.push_back(newNormalMapResult);
-
-            TextureResourceDataPtr newResourceData = std::make_shared<TextureResourceData>();
-            newResourceData->textureName = it->second.textureName;
-            resourceDatas.push_back(newResourceData);
-
-            cachedTextureNames.insert(it->second.textureName);
-            it = a_updateSet.erase(it);
+            // Earlier cached results take precedence over newly discovered representatives.
+            for (std::size_t i = initialSize; i > 0; --i) {
+                const auto& result = results[i - 1];
+                if (result.existResource) {
+                    if (auto group = groups.find(result.textureName); group != groups.end())
+                        group->second.representative = i - 1;
+                }
+            }
         }
+        if (results.empty() || a_updateSet.empty()) return geometryByIdentity;
 
-		//shere resource and use GPU resource instead of disk cache if multiple cache is loaded on the same texture name
-		for (auto& result : results) {
-			if (!result.existResource)
-				continue;
-			auto resultFound = std::find_if(results.begin(), results.end(), [&](NormalMapResult& r) {
-				return result.geometry != r.geometry && result.textureName == r.textureName && result.existResource == r.existResource;
-											});
-			if (resultFound == results.end())
-				continue;
-
-			NormalMapResult* srcResult = nullptr;
-			NormalMapResult* dstResult = nullptr;
-			if (result.diskCache == resultFound->diskCache)
-			{
-				if (result.vertexCount >= resultFound->vertexCount)
-				{
-					srcResult = &result;
-					dstResult = &*resultFound;
-				}
-				else
-				{
-					srcResult = &*resultFound;
-					dstResult = &result;
-				}
-			}
-			else
-			{
-				if (!result.diskCache)
-				{
-					srcResult = &result;
-					dstResult = &*resultFound;
-				}
-				else
-				{
-					srcResult = &*resultFound;
-					dstResult = &result;
-				}
-			}
-			dstResult->diskCache = srcResult->diskCache;
-			dstResult->texture = srcResult->texture;
-			logger::info("{}::{:x}::{} : Use share resource {:x}", __func__, a_actorID, dstResult->geoName, srcResult->hash);
-		}
-
-		//share resource if textureName is the same
-        for (auto it = a_updateSet.begin(); it != a_updateSet.end();)
-        {
-			const auto found = findGeometry(it->first);
-			if (!found)
-			{
-                it++;
-				continue;
-			}
-
-			if (std::find_if(results.begin(), results.end(), [&](NormalMapResult& result) { return it->first == result.geometry; }) != results.end())
-            {
-                it++;
-                continue;
-            }
-
-			const auto resultFound = std::find_if(results.begin(), results.end(), [&](NormalMapResult& result) {
-                return it->first != result.geometry && it->second.textureName == result.textureName && result.existResource;
-			});
-			if (resultFound == results.end())
-            {
-                it++;
-                continue;
-            }
-
-			logger::info("{}::{:x}::{} : Use share resource {:x}", __func__, a_actorID, it->second.geometryName, resultFound->hash);
-
-			NormalMapResult newNormalMapResult;
-			newNormalMapResult.slot = it->second.slot;
-			newNormalMapResult.geometry = it->first;
-			newNormalMapResult.vertexCount = found->objInfo.vertexCount();
-			newNormalMapResult.geoName = it->second.geometryName;
-			newNormalMapResult.texturePath = it->second.srcTexturePath.empty() ? it->second.detailTexturePath : it->second.srcTexturePath;
-			newNormalMapResult.textureName = it->second.textureName;
-			newNormalMapResult.texture = resultFound->texture;
-			newNormalMapResult.hash = found->hash;
-			newNormalMapResult.existResource = true;
-			newNormalMapResult.diskCache = resultFound->diskCache;
-			results.push_back(newNormalMapResult);
-
-			TextureResourceDataPtr newResourceData = std::make_shared<TextureResourceData>();
-			newResourceData->textureName = it->second.textureName;
-			resourceDatas.push_back(newResourceData);
-
-			mergedTextureGeometries.insert(it->first);
-            it = a_updateSet.erase(it);
-		}
+        std::unordered_set<RE::BSGeometry*> resolved;
+        resolved.reserve(results.size());
+        for (const auto& result : results) resolved.insert(result.geometry);
+        std::erase_if(a_updateSet, [&](const auto& update) {
+            const auto representative = groups.at(update.second.textureName).representative;
+            if (!representative || !resolved.insert(update.first).second) return false;
+            const auto& cached = results[*representative];
+            logger::info("{}::{:x}::{} : Use share resource {:x}", functionName, a_actorID, update.second.geometryName, cached.hash);
+            appendCached(update, *geometryByIdentity.at(update.first), cached.texture, cached.diskCache);
+            mergedTextureGeometries.insert(update.first);
+            return true;
+        });
         return geometryByIdentity;
 	}
 
@@ -504,8 +459,11 @@ namespace Mus {
 			return nullptr;
 		}
 		GeometryResourceDataPtr newGeometryResourceData = std::make_shared<GeometryResourceData>();
-		if (!CreateStructuredBuffer(device, a_data->vertices.data(), UINT(sizeof(DirectX::XMFLOAT3) * a_data->vertices.size()), sizeof(DirectX::XMFLOAT3), newGeometryResourceData->vertexBuffer, newGeometryResourceData->vertexSRV))
-			return nullptr;
+        if (rasterShaderInfo[isSecondGPUEnabled].usesVertexPositions) {
+            Microsoft::WRL::ComPtr<ID3D11Buffer> positions;
+            if (!CreateStructuredBuffer(device, a_data->vertices.data(), UINT(sizeof(DirectX::XMFLOAT3) * a_data->vertices.size()),
+                sizeof(DirectX::XMFLOAT3), positions, newGeometryResourceData->positionSRV)) return nullptr;
+        }
 		if (!CreateStructuredBuffer(device, a_data->uvs.data(), UINT(sizeof(DirectX::XMFLOAT2) * a_data->uvs.size()), sizeof(DirectX::XMFLOAT2), newGeometryResourceData->uvBuffer, newGeometryResourceData->uvSRV))
 			return nullptr;
 		if (!CreateStructuredBuffer(device, a_data->normals.data(), UINT(sizeof(DirectX::XMFLOAT3) * a_data->normals.size()), sizeof(DirectX::XMFLOAT3), newGeometryResourceData->normalBuffer, newGeometryResourceData->normalSRV))
@@ -556,7 +514,7 @@ namespace Mus {
         const auto tuning = Config::GetSingleton().GetRuntimeTuning();
         const auto compression = SelectTextureCompression(tuning->TextureCompress, tuning->TextureCompressQuality,
             sl.IsSecondGPU(), isImmediately.load());
-        const auto generationSignature = RuntimeGenerationSignature(*tuning, false, compression);
+        const auto generationSignature = BatchGenerationSignature(tuning, false, compression);
         const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature);
 
         const bool tangentZCorrection = Config::GetSingleton().GetTangentZCorrection();
@@ -931,11 +889,12 @@ namespace Mus {
             newNormalMapResult.texture->normalmapShaderResourceView = nullptr;
             newNormalMapResult.texture->normalmapUnorderedAccessView = nullptr;
             newNormalMapResult.hash = hash;
+            newNormalMapResult.mergePriority = geometry.mergePriority;
 
             results.push_back(newNormalMapResult);
             resourceDatas.push_back(newResourceData);
         }
-		PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression);
+		PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, false);
 		return results;
 	}
 
@@ -972,8 +931,8 @@ namespace Mus {
         const auto tuning = Config::GetSingleton().GetRuntimeTuning();
         const auto compression = SelectTextureCompression(tuning->TextureCompress, tuning->TextureCompressQuality,
             sl.IsSecondGPU(), isImmediately.load());
-        const auto generationSignature = RuntimeGenerationSignature(*tuning, true, compression);
-        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature);
+        const auto generationSignature = BatchGenerationSignature(tuning, true, compression);
+        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &rasterShaderInfo[isSecondGPUEnabled]);
 
         // Cached normal maps need no geometry uploads. CPU processing above remains
         // unchanged because it supplies the geometry hashes used by cache lookup.
@@ -1065,26 +1024,26 @@ namespace Mus {
             Microsoft::WRL::ComPtr<ID3D11Texture2D> dstTexture2D = nullptr;
             auto gpuGeometrySamples = RasterGeometrySampleLimit(dstDesc.Width, dstDesc.Height);
             const auto totalTris = objInfo.indicesCount() / 3;
-            std::vector<std::uint8_t> largeTriangles;
-            largeTriangles.reserve(totalTris);
-            for (auto index = objInfo.indicesStart; index < objInfo.indicesEnd; index += 3) {
-                bool largeTriangle = false;
-                const auto i0 = a_data->indices[index], i1 = a_data->indices[index + 1], i2 = a_data->indices[index + 2];
-                if (i0 >= a_data->uvs.size() || i1 >= a_data->uvs.size() || i2 >= a_data->uvs.size() ||
-                    !ReserveGPURasterSamples(a_data->uvs[i0], a_data->uvs[i1], a_data->uvs[i2],
-                        dstDesc.Width, dstDesc.Height, gpuGeometrySamples, gpuBatchSamples, largeTriangle)) {
-                    logger::warn("{}::{:x}::{} : unsupported UV or GPU raster budget exceeded", _func_, a_actorID, update.second.geometryName);
-                    return {};
-                }
-                largeTriangles.push_back(largeTriangle ? 1 : 0);
-            }
             if (!totalTris) continue;
             const bool directDispatch = sl.IsSecondGPU() || isNoSplitGPU;
             const auto subResolution = std::max(1u, 4096u / (1u << divideTaskQ));
             const auto subSize = directDispatch ? 1u : std::min(totalTris,
                 std::max(1u, (dstDesc.Width / subResolution) * (dstDesc.Height / subResolution)));
-            const auto chunks = PlanGPURasterChunks(objInfo.indicesStart, largeTriangles,
-                (totalTris + subSize - 1) / subSize);
+            const auto chunks = PlanGPURasterChunks(objInfo.indicesStart, totalTris, (totalTris + subSize - 1) / subSize,
+                [&](std::uint32_t begin, std::uint32_t end, bool& parallel) {
+                    for (auto index = begin; index < end; index += 3) {
+                        const auto i0 = a_data->indices[index], i1 = a_data->indices[index + 1], i2 = a_data->indices[index + 2];
+                        if (i0 >= a_data->uvs.size() || i1 >= a_data->uvs.size() || i2 >= a_data->uvs.size() ||
+                            !ReserveGPURasterSamples(a_data->uvs[i0], a_data->uvs[i1], a_data->uvs[i2],
+                                dstDesc.Width, dstDesc.Height, gpuGeometrySamples, gpuBatchSamples, parallel))
+                            return false;
+                    }
+                    return true;
+                });
+            if (chunks.empty()) {
+                logger::warn("{}::{:x}::{} : unsupported UV or GPU raster budget exceeded", _func_, a_actorID, update.second.geometryName);
+                return {};
+            }
             hr = device->CreateTexture2D(&dstDesc, nullptr, &dstTexture2D);
             if (FAILED(hr))
             {
@@ -1160,6 +1119,13 @@ namespace Mus {
             cbData.detailStrength = update.second.detailStrength;
             cbData.vertexEnd = a_data->vertices.size();
             const bool measureGPU = Config::GetSingleton().GetUpdateNormalMapTime2();
+            ID3D11ShaderResourceView* const inputs[] = {
+                geoData->positionSRV.Get(), geoData->uvSRV.Get(), geoData->normalSRV.Get(),
+                geoData->tangentSRV.Get(), geoData->bitangentSRV.Get(), geoData->indicesSRV.Get(),
+                newResourceData->srcShaderResourceView.Get(), newResourceData->detailShaderResourceView.Get(),
+                newResourceData->overlayShaderResourceView.Get(), newResourceData->maskShaderResourceView.Get()
+            };
+            ID3D11UnorderedAccessView* const outputs[] = {dstUnorderedAccessView.Get(), pixelOwnerUAV.Get()};
             const auto dispatchChunk = [&](const GPURasterChunk& chunk, UINT phase, const std::string& phaseLabel) {
                 auto parameters = cbData;
                 parameters.indicesStart = chunk.indicesStart;
@@ -1184,18 +1150,8 @@ namespace Mus {
                     }
                     context->CSSetShader(updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
                     context->CSSetConstantBuffers(0, 1, updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
-                    context->CSSetShaderResources(0, 1, geoData->vertexSRV.GetAddressOf());
-                    context->CSSetShaderResources(1, 1, geoData->uvSRV.GetAddressOf());
-                    context->CSSetShaderResources(2, 1, geoData->normalSRV.GetAddressOf());
-                    context->CSSetShaderResources(3, 1, geoData->tangentSRV.GetAddressOf());
-                    context->CSSetShaderResources(4, 1, geoData->bitangentSRV.GetAddressOf());
-                    context->CSSetShaderResources(5, 1, geoData->indicesSRV.GetAddressOf());
-                    context->CSSetShaderResources(6, 1, newResourceData->srcShaderResourceView.GetAddressOf());
-                    context->CSSetShaderResources(7, 1, newResourceData->detailShaderResourceView.GetAddressOf());
-                    context->CSSetShaderResources(8, 1, newResourceData->overlayShaderResourceView.GetAddressOf());
-                    context->CSSetShaderResources(9, 1, newResourceData->maskShaderResourceView.GetAddressOf());
-                    context->CSSetUnorderedAccessViews(0, 1, dstUnorderedAccessView.GetAddressOf(), nullptr);
-                    context->CSSetUnorderedAccessViews(1, 1, pixelOwnerUAV.GetAddressOf(), nullptr);
+                    context->CSSetShaderResources(0, static_cast<UINT>(std::size(inputs)), inputs);
+                    context->CSSetUnorderedAccessViews(0, static_cast<UINT>(std::size(outputs)), outputs, nullptr);
                     context->CSSetSamplers(0, 1, samplerState[isSecondGPUEnabled].GetAddressOf());
                     const auto triangleCount = (chunk.indicesEnd - chunk.indicesStart) / 3;
                     context->Dispatch((triangleCount + 63) / 64, chunk.parallelRaster ? 64 : 1, 1);
@@ -1235,6 +1191,7 @@ namespace Mus {
             newNormalMapResult.texture->normalmapShaderResourceView = dstShaderResourceView;
             newNormalMapResult.texture->normalmapUnorderedAccessView = dstUnorderedAccessView;
             newNormalMapResult.hash = hash;
+            newNormalMapResult.mergePriority = geometry.mergePriority;
 
             results.push_back(newNormalMapResult);
             resourceDatas.push_back(newResourceData);
@@ -1242,7 +1199,7 @@ namespace Mus {
         // No output aliases the scratch map; the context retains queued uses.
         pixelOwnerUAV.Reset();
         pixelOwnerTexture.Reset();
-		PostProcessingGPU(device, context, resourceDatas, results, mergedTextureGeometries, compression);
+		PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, true);
 		return results;
 	}
 
@@ -1568,8 +1525,9 @@ namespace Mus {
 		return true;
 	}
 
-	void ObjectNormalMapUpdater::PostProcessing(ID3D11Device *device, ID3D11DeviceContext *context, ResourceDatas &resourceDatas, UpdateResult &results, MergedTextureGeometries &mergedTextureGeometries, const TextureCompressionPlan& compression)
-	{
+    void ObjectNormalMapUpdater::PostProcessing(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas,
+        UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration)
+    {
         std::unordered_set<RE::BSGeometry*> failedCopyResources;
         std::unordered_set<const TextureResource*> compressionFallbacks;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingScratch;
@@ -1578,78 +1536,113 @@ namespace Mus {
                 if (candidate.texture == failed.texture)
                     failedCopyResources.insert(candidate.geometry);
         };
+
+        // Tiny batches cost less to scan directly than to populate hash tables.
+        const auto newCount = std::ranges::count_if(results, [](const auto& result) { return !result.existResource; });
+        const bool largeBatch = newCount >= 48;
+        bool indexGroups = false;
+        if (newCount > 1) {
+            std::vector<NormalMapResult*> ordered;
+            ordered.reserve(results.size());
+            for (auto& result : results) ordered.push_back(&result);
+            std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+                return BeforeTextureMerge(a->vertexCount, a->mergePriority, b->vertexCount, b->mergePriority);
+            });
+
+            // Keep destination order global: failures and duplicate geometries can affect other groups.
+            std::optional<std::unordered_map<std::string_view, std::size_t>> firstByName;
+            std::vector<std::size_t> nextWithName;
+            if (largeBatch) {
+                const auto firstNew = std::find_if(ordered.begin(), ordered.end(), [](const auto* r) { return !r->existResource; });
+                indexGroups = std::any_of(firstNew + 1, ordered.end(), [&](const auto* r) {
+                    return !r->existResource && r->textureName != (*firstNew)->textureName;
+                });
+            }
+            if (indexGroups) {
+                firstByName.emplace();
+                nextWithName.resize(ordered.size());
+                for (auto i = ordered.size(); i-- > 0;) {
+                    if (ordered[i]->existResource) continue;
+                    auto it = firstByName->try_emplace(ordered[i]->textureName, ordered.size()).first;
+                    nextWithName[i] = std::exchange(it->second, i);
+                }
+            }
+            std::vector<TextureResourceDataPtr*> resourceByGeometry;
+            const auto findResource = [&](RE::BSGeometry* geometry) -> TextureResourceDataPtr* {
+                if (indexGroups && newCount >= 128) {
+                    const auto identity = [](const auto* resource) { return (*resource)->geometry; };
+                    if (resourceByGeometry.empty()) {
+                        resourceByGeometry.reserve(resourceDatas.size());
+                        for (auto& resource : resourceDatas)
+                            resourceByGeometry.push_back(&resource);
+                        std::ranges::stable_sort(resourceByGeometry, std::less<>{}, identity);
+                    }
+                    const auto found = std::ranges::lower_bound(resourceByGeometry, geometry, std::less<>{}, identity);
+                    return found == resourceByGeometry.end() || identity(*found) != geometry ? nullptr : *found;
+                }
+                const auto found = std::find_if(resourceDatas.begin(), resourceDatas.end(),
+                    [&](const auto& resource) { return resource->geometry == geometry; });
+                return found == resourceDatas.end() ? nullptr : &*found;
+            };
+            for (auto* destination : ordered) {
+                const auto& dst = *destination;
+                if (dst.existResource || failedCopyResources.contains(dst.geometry) || mergedTextureGeometries.contains(dst.geometry))
+                    continue;
+                const auto first = indexGroups ? firstByName->at(dst.textureName) : 0;
+                if (indexGroups && nextWithName[first] == ordered.size()) continue;
+                for (auto i = first; i < ordered.size(); i = indexGroups ? nextWithName[i] : i + 1) {
+                    auto& src = *ordered[i];
+                    if (src.existResource || src.geometry == dst.geometry || mergedTextureGeometries.contains(src.geometry) ||
+                        failedCopyResources.contains(src.geometry) || src.textureName != dst.textureName || src.vertexCount > dst.vertexCount)
+                        continue;
+                    const auto resource = findResource(src.geometry);
+                    if (!resource) {
+                        rejectTexture(dst);
+                        rejectTexture(src);
+                        break;
+                    }
+                    logger::info("{} : Merge texture {} into {}...", src.textureName, src.geoName, dst.geoName);
+                    const bool merged = gpuGeneration
+                        ? MergeTextureGPU(device, context, *resource, dst.texture->normalmapUnorderedAccessView.Get(),
+                            dst.texture->normalmapTexture2D.Get(), src.texture->normalmapShaderResourceView.Get())
+                        : MergeTexture(device, context, *resource, dst.texture->normalmapTexture2D.Get(), src.texture->normalmapTexture2D.Get());
+                    if (!merged) {
+                        rejectTexture(dst);
+                        rejectTexture(src);
+                        break;
+                    }
+                    src.texture = dst.texture;
+                    mergedTextureGeometries.insert(src.geometry);
+                }
+            }
+        }
+
+        // Index the final image identities after every successful merge has rebound its source.
+        std::vector<const NormalMapResult*> aliases;
+        const auto imageOf = [](const NormalMapResult* alias) { return alias->texture.get(); };
+        if (indexGroups) {
+            aliases.reserve(results.size());
+            for (const auto& result : results)
+                if (!result.existResource) aliases.push_back(&result);
+            std::ranges::sort(aliases, std::less<>{}, imageOf);
+        }
         const auto publishResource = [&](const NormalMapResult& result) {
             if (compressionFallbacks.contains(result.texture.get())) return;
-            // This immutable certificate belongs to this exact completed image.
             auto& hashes = result.texture->componentHashes;
             hashes.clear();
-            for (const auto& alias : results)
-                if (!alias.existResource && alias.texture == result.texture)
-                    hashes.push_back(alias.hash);
+            if (indexGroups) {
+                for (const auto* alias : std::ranges::equal_range(aliases, result.texture.get(), std::less<>{}, imageOf))
+                    hashes.push_back(alias->hash);
+            } else {
+                for (const auto& alias : results)
+                    if (!alias.existResource && alias.texture == result.texture) hashes.push_back(alias.hash);
+            }
             std::sort(hashes.begin(), hashes.end());
             hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
             NormalMapStore::GetSingleton().AddResource(result.hash, result.texture);
         };
 
-		//merge texture
-		{
-			bool merged = false;
-            std::vector<NormalMapResult*> ordered;
-            ordered.reserve(results.size());
-            for (auto& result : results) ordered.push_back(&result);
-            std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
-                return BeforeTextureMerge(a->vertexCount, a->hash, b->vertexCount, b->hash);
-            });
-            for (const auto* destination : ordered)
-            {
-                const auto& dst = *destination;
-                if (dst.existResource || failedCopyResources.contains(dst.geometry))
-                    continue;
-                if (mergedTextureGeometries.find(dst.geometry) != mergedTextureGeometries.end())
-                    continue;
-
-                for (auto* source : ordered)
-                {
-                    auto& src = *source;
-                    if (src.existResource || failedCopyResources.contains(src.geometry))
-                        continue;
-					if (src.geometry == dst.geometry)
-						continue;
-					if (mergedTextureGeometries.find(src.geometry) != mergedTextureGeometries.end())
-						continue;
-					if (src.textureName != dst.textureName)
-						continue;
-					if (src.vertexCount > dst.vertexCount)
-						continue;
-
-					auto srcResource = std::find_if(resourceDatas.begin(), resourceDatas.end(), [&](TextureResourceDataPtr& resource) { return resource->geometry == src.geometry; });
-					if (srcResource == resourceDatas.end())
-                    {
-                        rejectTexture(dst);
-                        rejectTexture(src);
-                        break;
-                    }
-					logger::info("{} : Merge texture {} into {}...", src.textureName, src.geoName, dst.geoName);
-					bool mergeResult = false;
-					mergeResult = MergeTexture(device, context, *srcResource,
-												  dst.texture->normalmapTexture2D.Get(), src.texture->normalmapTexture2D.Get());
-					if (mergeResult)
-					{
-						src.texture = dst.texture;
-						mergedTextureGeometries.insert(src.geometry);
-						merged = true;
-					}
-                    else
-                    {
-                        rejectTexture(dst);
-                        rejectTexture(src);
-                        break;
-                    }
-				}
-			}
-		}
-
-		const bool isSecondGPU = Shader::ShaderManager::GetSingleton().IsSecondGPUResource(context);
+        const bool isSecondGPU = Shader::ShaderManager::GetSingleton().IsSecondGPUResource(context);
         for (std::uint32_t i = 0; i < results.size(); i++)
         {
             auto& result = results[i];
@@ -1660,7 +1653,10 @@ namespace Mus {
                 continue;
             if (mergedTextureGeometries.find(result.geometry) != mergedTextureGeometries.end())
                 continue;
-            if (!GenerateMips(device, context, resourceData, result.texture->normalmapTexture2D.Get()))
+            const bool generated = gpuGeneration
+                ? GenerateMipsGPU(device, context, resourceData, result.texture->normalmapShaderResourceView.Get(), result.texture->normalmapTexture2D.Get())
+                : GenerateMips(device, context, resourceData, result.texture->normalmapTexture2D.Get());
+            if (!generated)
                 rejectTexture(result);
         }
         for (std::uint32_t i = 0; i < results.size(); i++)
@@ -1729,191 +1725,6 @@ namespace Mus {
                 result.texture->normalmapUnorderedAccessView.Reset();
                 resourceData->GetQuery(device, context);
 				{
-                    std::lock_guard lg(resourceDataMapLock);
-                    resourceDataMap.push_back(resourceData);
-                }
-                logger::info("{} : normalmap created", result.textureName, result.geoName);
-                publishResource(result);
-            }
-            else
-            {
-                if (CopyResourceSecondToMain(resourceData, result.texture->normalmapTexture2D, result.texture->normalmapShaderResourceView))
-                {
-                    logger::info("{} : normalmap created", result.textureName, result.geoName);
-                    result.texture->normalmapUnorderedAccessView.Reset();
-                    publishResource(result);
-                }
-                else
-                    rejectTexture(result);
-            }
-        }
-        std::erase_if(results, [&](const auto& result) {
-            return failedCopyResources.find(result.geometry) != failedCopyResources.end();
-        });
-	}
-    void ObjectNormalMapUpdater::PostProcessingGPU(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas, UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression)
-    {
-        std::unordered_set<RE::BSGeometry*> failedCopyResources;
-        std::unordered_set<const TextureResource*> compressionFallbacks;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingScratch;
-        const auto rejectTexture = [&](const NormalMapResult& failed) {
-            for (const auto& candidate : results)
-                if (candidate.texture == failed.texture)
-                    failedCopyResources.insert(candidate.geometry);
-        };
-        const auto publishResource = [&](const NormalMapResult& result) {
-            if (compressionFallbacks.contains(result.texture.get())) return;
-            // This immutable certificate belongs to this exact completed image.
-            auto& hashes = result.texture->componentHashes;
-            hashes.clear();
-            for (const auto& alias : results)
-                if (!alias.existResource && alias.texture == result.texture)
-                    hashes.push_back(alias.hash);
-            std::sort(hashes.begin(), hashes.end());
-            hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
-            NormalMapStore::GetSingleton().AddResource(result.hash, result.texture);
-        };
-
-        // merge texture
-        {
-            bool merged = false;
-            std::vector<NormalMapResult*> ordered;
-            ordered.reserve(results.size());
-            for (auto& result : results) ordered.push_back(&result);
-            std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
-                return BeforeTextureMerge(a->vertexCount, a->hash, b->vertexCount, b->hash);
-            });
-            for (const auto* destination : ordered)
-            {
-                const auto& dst = *destination;
-                if (dst.existResource || failedCopyResources.contains(dst.geometry))
-                    continue;
-                if (mergedTextureGeometries.find(dst.geometry) != mergedTextureGeometries.end())
-                    continue;
-
-                for (auto* source : ordered)
-                {
-                    auto& src = *source;
-                    if (src.existResource || failedCopyResources.contains(src.geometry))
-                        continue;
-                    if (src.geometry == dst.geometry)
-                        continue;
-                    if (mergedTextureGeometries.find(src.geometry) != mergedTextureGeometries.end())
-                        continue;
-                    if (src.textureName != dst.textureName)
-                        continue;
-                    if (src.vertexCount > dst.vertexCount)
-                        continue;
-
-                    auto resourceIt = std::find_if(resourceDatas.begin(), resourceDatas.end(), [&](TextureResourceDataPtr& resource) { return resource->geometry == src.geometry; });
-                    if (resourceIt == resourceDatas.end())
-                    {
-                        rejectTexture(dst);
-                        rejectTexture(src);
-                        break;
-                    }
-                    logger::info("{} : Merge texture {} into {}...", src.textureName, src.geoName, dst.geoName);
-                    bool mergeResult = false;
-                    mergeResult = MergeTextureGPU(device, context, *resourceIt,
-                                                  dst.texture->normalmapUnorderedAccessView.Get(),
-                                                  dst.texture->normalmapTexture2D.Get(),
-                                                  src.texture->normalmapShaderResourceView.Get());
-                    if (mergeResult)
-                    {
-                        src.texture = dst.texture;
-                        mergedTextureGeometries.insert(src.geometry);
-                        merged = true;
-                    }
-                    else
-                    {
-                        rejectTexture(dst);
-                        rejectTexture(src);
-                        break;
-                    }
-                }
-            }
-        }
-
-        const bool isSecondGPU = Shader::ShaderManager::GetSingleton().IsSecondGPUResource(context);
-        for (std::uint32_t i = 0; i < results.size(); i++)
-        {
-            auto& result = results[i];
-            auto& resourceData = resourceDatas[i];
-            if (failedCopyResources.contains(result.geometry))
-                continue;
-            if (result.existResource)
-                continue;
-            if (mergedTextureGeometries.find(result.geometry) != mergedTextureGeometries.end())
-                continue;
-            if (!GenerateMipsGPU(device, context, resourceData, result.texture->normalmapShaderResourceView.Get(), result.texture->normalmapTexture2D.Get()))
-                rejectTexture(result);
-        }
-        for (std::uint32_t i = 0; i < results.size(); i++)
-        {
-            auto& result = results[i];
-            auto& resourceData = resourceDatas[i];
-            if (failedCopyResources.contains(result.geometry))
-                continue;
-            if (result.existResource)
-                continue;
-            if (mergedTextureGeometries.find(result.geometry) != mergedTextureGeometries.end())
-                continue;
-            if (!CompressTexture(device, context, resourceData, result.texture->normalmapTexture2D, compression, stagingScratch)) {
-                if (!result.texture->normalmapTexture2D) rejectTexture(result);
-                else compressionFallbacks.insert(result.texture.get());
-            }
-        }
-        for (std::uint32_t i = 0; i < results.size(); i++)
-        {
-            auto& result = results[i];
-            auto& resourceData = resourceDatas[i];
-            if (failedCopyResources.contains(result.geometry))
-                continue;
-            if (result.existResource)
-                continue;
-            if (mergedTextureGeometries.find(result.geometry) != mergedTextureGeometries.end())
-                continue;
-            if (!isSecondGPU)
-            {
-                D3D11_TEXTURE2D_DESC desc;
-                result.texture->normalmapTexture2D->GetDesc(&desc);
-                HRESULT hr;
-                if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
-                {
-                    resourceData->stagingTexture2D = result.texture->normalmapTexture2D;
-                    desc.Usage = D3D11_USAGE_DEFAULT;
-                    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                    desc.CPUAccessFlags = 0;
-                    desc.MiscFlags = 0;
-                    hr = device->CreateTexture2D(&desc, nullptr, result.texture->normalmapTexture2D.ReleaseAndGetAddressOf());
-                    if (FAILED(hr))
-                    {
-                        logger::error("{} : Failed to create Texture2D ({})", resourceData->textureName, hr);
-                        rejectTexture(result);
-                        continue;
-                    }
-                    if (!CopySubresourceRegion(device, context, result.texture->normalmapTexture2D.Get(), resourceData->stagingTexture2D.Get()))
-                    {
-                        rejectTexture(result);
-                        continue;
-                    }
-                }
-                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
-                srvDesc.Format = desc.Format;
-                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                srvDesc.Texture2D.MipLevels = desc.MipLevels;
-                srvDesc.Texture2D.MostDetailedMip = 0;
-                hr = device->CreateShaderResourceView(result.texture->normalmapTexture2D.Get(), &srvDesc, result.texture->normalmapShaderResourceView.ReleaseAndGetAddressOf());
-                if (FAILED(hr))
-                {
-                    logger::error("{} : Failed to create ShaderResourceView ({})", resourceData->textureName, hr);
-                    rejectTexture(result);
-                    continue;
-                }
-
-                result.texture->normalmapUnorderedAccessView.Reset();
-                resourceData->GetQuery(device, context);
-                {
                     std::lock_guard lg(resourceDataMapLock);
                     resourceDataMap.push_back(resourceData);
                 }
@@ -2355,7 +2166,9 @@ namespace Mus {
 
 			if (mipLevel == 0)
 			{
-				hr = device->CreateTexture2D(&desc, nullptr, &resourceData->generateMipsData.texture2D);
+				auto bleedDesc = desc;
+				bleedDesc.MipLevels = 1;
+				hr = device->CreateTexture2D(&bleedDesc, nullptr, &resourceData->generateMipsData.texture2D);
 				if (FAILED(hr)) {
 					logger::error("{} : Failed to create texture 2d ({})", __func__, hr);
 					return false;

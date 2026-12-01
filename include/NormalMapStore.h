@@ -63,6 +63,9 @@ namespace Mus{
         std::atomic<std::uint64_t> diskReadBytes{0};
         std::mutex diskCacheLock;
 		struct DiskCacheInfo {
+            // Older metadata starts with a component count (1..1024) and may
+            // describe pixels from a position-dependent shader under a stock key.
+            static constexpr std::uint32_t formatTag = 0x344E554D; // "MUN4"
 			std::vector<std::uint64_t> componentHashes;
 			std::uint32_t mipLevels = 0;
 			std::vector<std::uint32_t> rowPitch;

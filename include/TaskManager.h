@@ -1,5 +1,6 @@
 #pragma once
 #include "AsyncWork.h"
+#include "Condition.h"
 #include "GeometryRetry.h"
 #include <future>
 #include <optional>
@@ -82,7 +83,8 @@ namespace Mus {
 
 		bool QUpdateNormalMap(RE::Actor* a_actor, bSlotbit bipedSlot = BipedObjectSlot::kAll, bool requireEnqueue = false);
 
-		bool QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot);
+		bool QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot,
+            const ConditionManager::Condition& condition);
 		void QUpdateNormalMapImpl(RE::FormID a_actorID, std::string a_actorName, GeometryDataPtr a_geoData, UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot);
 
 		void RunManageResource(bool isImminently);
@@ -121,7 +123,8 @@ namespace Mus {
         GeometryRetry geometryRetry;
         RE::FormID lastScanActor = 0;
         RE::FormID lastDistanceActor = 0;
-        std::vector<std::function<void()>> deferredCallbacks;
+        FrameTaskQueue::ReadyBatch deferredCallbacks;
+        bool runningCallbacks = false;
 
 		bool isPressedHotKey1 = false;
 		bool isResetTasks = false;

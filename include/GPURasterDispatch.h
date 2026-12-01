@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -13,18 +15,22 @@ namespace Mus {
     // Classify shader-sized blocks, then coalesce adjacent blocks of the same
     // kind. This bounds wasted wide dispatch lanes to 63 small triangles near
     // a large one without turning alternating inputs into one dispatch per face.
-    inline std::vector<GPURasterChunk> PlanGPURasterChunks(std::uint32_t indicesStart,
-        std::span<const std::uint8_t> largeTriangles, std::uint32_t maxTrianglesPerChunk) {
+    template <class ClassifyBlock>
+    std::vector<GPURasterChunk> PlanGPURasterChunks(std::uint32_t indicesStart, std::size_t triangleCount,
+        std::uint32_t maxTrianglesPerChunk, ClassifyBlock classifyBlock) {
         std::vector<GPURasterChunk> result;
-        if (largeTriangles.empty() || !maxTrianglesPerChunk) return result;
+        // Absolute indices and the exclusive end are 32-bit shader constants.
+        const auto available = (std::numeric_limits<std::uint32_t>::max)() - indicesStart;
+        if (!triangleCount || !maxTrianglesPerChunk || triangleCount > available / 3u) return result;
+        const auto total = static_cast<std::uint32_t>(triangleCount);
         maxTrianglesPerChunk = std::min(maxTrianglesPerChunk, 64u * 65535u);
         const auto blockSize = std::min(64u, maxTrianglesPerChunk);
-        for (std::uint32_t first = 0; first < largeTriangles.size();) {
-            const auto end = std::min<std::uint32_t>(static_cast<std::uint32_t>(largeTriangles.size()), first + blockSize);
-            const bool parallel = std::any_of(largeTriangles.begin() + first, largeTriangles.begin() + end,
-                [](std::uint8_t large) { return large != 0; });
+        for (std::uint32_t first = 0; first < total;) {
+            const auto end = first + std::min(total - first, blockSize);
             const auto beginIndex = indicesStart + first * 3;
             const auto endIndex = indicesStart + end * 3;
+            bool parallel = false;
+            if (!classifyBlock(beginIndex, endIndex, parallel)) return {};
             if (!result.empty() && result.back().parallelRaster == parallel &&
                 (endIndex - result.back().indicesStart) / 3 <= maxTrianglesPerChunk)
                 result.back().indicesEnd = endIndex;
@@ -33,5 +39,17 @@ namespace Mus {
             first = end;
         }
         return result;
+    }
+
+    inline std::vector<GPURasterChunk> PlanGPURasterChunks(std::uint32_t indicesStart,
+        std::span<const std::uint8_t> largeTriangles, std::uint32_t maxTrianglesPerChunk) {
+        return PlanGPURasterChunks(indicesStart, largeTriangles.size(), maxTrianglesPerChunk,
+            [&](std::uint32_t beginIndex, std::uint32_t endIndex, bool& parallel) {
+                const auto first = (beginIndex - indicesStart) / 3;
+                const auto end = (endIndex - indicesStart) / 3;
+                parallel = std::any_of(largeTriangles.begin() + first, largeTriangles.begin() + end,
+                    [](std::uint8_t large) { return large != 0; });
+                return true;
+            });
     }
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include "RasterShaderInterface.h"
 
 namespace Mus {
 	namespace Shader {
@@ -18,7 +19,8 @@ namespace Mus {
 			typedef Microsoft::WRL::ComPtr<ID3DBlob> Blob;
 			typedef Microsoft::WRL::ComPtr<ID3D11Device> Device;
 
-			ComputeShader GetComputeShader(ID3D11Device* device, std::string shaderName);
+			ComputeShader GetComputeShader(ID3D11Device* device, std::string shaderName,
+				RasterShaderInfo* rasterInfo = nullptr);
 			VertexShader GetVertexShader(ID3D11Device* device, std::string shaderName);
 			PixelShader GetPixelShader(ID3D11Device* device, std::string shaderName);
 
@@ -69,7 +71,11 @@ namespace Mus {
 				Pixel
 			};
 			std::wstring GetShaderFilePath(std::string shaderName, bool compiled, ShaderType shaderType);
-			ComputeShader CreateComputeShader(ID3D11Device* device, std::string shaderName);
+			struct LoadedComputeShader {
+				ComputeShader shader;
+				RasterShaderInfo rasterInfo;
+			};
+			LoadedComputeShader CreateComputeShader(ID3D11Device* device, std::string shaderName);
 			VertexShader CreateVertexShader(ID3D11Device* device, std::string shaderName);
 			PixelShader CreatePixelShader(ID3D11Device* device, std::string shaderName);
 
@@ -81,7 +87,7 @@ namespace Mus {
 			Microsoft::WRL::ComPtr<ID3D11Device> secondDevice_;
 			bool isSearchSecondGPU = true;
 
-			tbb::concurrent_unordered_map<std::string, ComputeShader> computeShaders;
+			tbb::concurrent_unordered_map<std::string, LoadedComputeShader> computeShaders;
 			tbb::concurrent_unordered_map<std::string, VertexShader> vertexShaders;
 			tbb::concurrent_unordered_map<std::string, PixelShader> pixelShaders;
 

@@ -8,6 +8,10 @@
 
 namespace Mus {
     namespace {
+        bool IsOverlayGeometryName(std::string_view lowerName) {
+            return lowerName.contains("[ovl") || lowerName.contains("[sovl") || lowerName.contains("overlay");
+        }
+
         bool GeometryBuffersPending(RE::BSGeometry* geometry) {
             const auto* shape = geometry ? geometry->AsTriShape() : nullptr;
             if (!shape) return false;
@@ -401,7 +405,8 @@ namespace Mus {
             // Recheck actual distance at dispatch, rather than waiting for the
             // bounded distance sweep to reach a newly queued/moving actor.
             if (!IsActorInRange(actor) || GetIsUpdating(id)) continue;
-            if (!ConditionManager::GetSingleton().GetCondition(actor).Enable) {
+            const auto condition = ConditionManager::GetSingleton().GetCondition(actor);
+            if (!condition.Enable) {
                 std::lock_guard lock(updateSlotQueueLock);
                 updateSlotQueue.erase(id);
                 pendingBufferGroups.erase(id);
@@ -432,7 +437,7 @@ namespace Mus {
                     updateSlotQueue[id] |= slots;
                 }
             } else {
-                if (!QUpdateNormalMapImpl(actor, std::move(geometries), slots) && !stoppingComputations.load()) {
+                if (!QUpdateNormalMapImpl(actor, std::move(geometries), slots, condition) && !stoppingComputations.load()) {
                     std::lock_guard lock(updateSlotQueueLock);
                     updateSlotQueue[id] |= slots;
                 }
@@ -455,29 +460,30 @@ namespace Mus {
 
 	void TaskManager::RunDelayTask()
 	{
-		auto delayTask_ = std::move(deferredCallbacks);
-		deferredCallbacks.clear();
-		auto ready = delayTasks.TakeReady();
-		delayTask_.insert(delayTask_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
-		if (delayTask_.empty()) return;
+        if (runningCallbacks) return;
+        delayTasks.TakeReady(deferredCallbacks);
+        if (!deferredCallbacks.count) return;
+        struct FinishFrame {
+            FrameTaskQueue::ReadyBatch& batch;
+            bool& running;
+            std::size_t completed = 0;
+            ~FinishFrame() { batch.DiscardFirst(completed); running = false; }
+        } frame{ deferredCallbacks, runningCallbacks };
+        runningCallbacks = true;
 		if (Config::GetSingleton().GetQueueTime())
 			PerformanceLog(std::string(__func__), false, false);
         // Completion callbacks can write live materials; never dispatch them via TBB.
         const auto callbackStart = GeometryRetry::Clock::now();
-        std::size_t completed = 0;
-        for (; completed < delayTask_.size(); ++completed) {
-            if (completed >= 4 || (completed && GeometryRetry::Clock::now() - callbackStart >= std::chrono::milliseconds(2)))
+        while (frame.completed < deferredCallbacks.count) {
+            if (frame.completed && GeometryRetry::Clock::now() - callbackStart >= std::chrono::milliseconds(2))
                 break;
-            try { delayTask_[completed](); }
+            try { deferredCallbacks.callbacks[frame.completed++](); }
             catch (const std::exception& e) { logger::error("Delayed task failed: {}", e.what()); }
             catch (...) { logger::error("Delayed task failed with unknown exception"); }
         }
-        if (completed < delayTask_.size()) {
-            deferredCallbacks.insert(deferredCallbacks.end(), std::make_move_iterator(delayTask_.begin() + completed), std::make_move_iterator(delayTask_.end()));
-        }
 
 		if (Config::GetSingleton().GetQueueTime())
-			PerformanceLog(std::string(__func__), true, false, delayTask_.size());
+			PerformanceLog(std::string(__func__), true, false, frame.completed);
 	}
 	void TaskManager::RegisterDelayTask(std::function<void()> func) 
 	{
@@ -509,13 +515,11 @@ namespace Mus {
 			using Feature = RE::BSShaderMaterial::Feature;
 			if (!geometry || geometry->name.empty())
 				return RE::BSVisit::BSVisitControl::kContinue;
-			if (IsContainString(geometry->name.c_str(), "[Ovl") || IsContainString(geometry->name.c_str(), "[SOvl") || IsContainString(geometry->name.c_str(), "overlay")) //without overlay
-				return RE::BSVisit::BSVisitControl::kContinue;
-			if (!geometry->GetGeometryRuntimeData().shaderProperty)
-				return RE::BSVisit::BSVisitControl::kContinue;
             auto effect = geometry->GetGeometryRuntimeData().shaderProperty.get();
 			if (!effect)
 				return RE::BSVisit::BSVisitControl::kContinue;
+            if (IsOverlayGeometryName(lowLetter(geometry->name.c_str())))
+                return RE::BSVisit::BSVisitControl::kContinue;
 			auto lightingShader = netimmerse_cast<RE::BSLightingShaderProperty*>(effect);
 			if (!lightingShader || !lightingShader->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals))
 				return RE::BSVisit::BSVisitControl::kContinue;
@@ -560,7 +564,8 @@ namespace Mus {
         return true;
     }
 
-	bool TaskManager::QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot)
+	bool TaskManager::QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot,
+        const ConditionManager::Condition& condition)
 	{
 		if (stoppingComputations.load())
             return false;
@@ -568,7 +573,6 @@ namespace Mus {
 			return false;
         if (!IsActorEnabled(a_actor)) return true;
 
-        auto condition = ConditionManager::GetSingleton().GetCondition(a_actor);
         if (!condition.Enable)
             return true;
 
@@ -603,7 +607,6 @@ namespace Mus {
             }
         }
         std::unordered_set<std::string> unavailableGroups;
-        std::unordered_set<RE::BSGeometry*> readyGeometries;
 		const float detailStrength = Papyrus::ReadDetailStrength(id, condition.DetailStrength);
         const auto saveDetailTexturePath = GetDetailNormalMapPath(a_actor);
         const auto saveOverlayTexturePath = GetOverlayNormalMapPath(a_actor);
@@ -653,20 +656,19 @@ namespace Mus {
 			if ((!condition.HeadEnable || !Config::GetSingleton().GetHeadEnable()) && slot == RE::BIPED_OBJECT::kHead)
 				continue;
 
-            const auto textureName = GetTextureName(a_actor, slot, texturePath);
             const bool requested = (bipedSlot & (1u << slot)) != 0;
 			if (!newGeometryData->CopyGeometryData(geo)) {
-                if (requested && GeometryBuffersPending(geo)) unavailableGroups.insert(textureName);
+                if (requested && GeometryBuffersPending(geo))
+                    unavailableGroups.insert(GetTextureName(a_actor, slot, texturePath));
                 continue;
             }
-            readyGeometries.insert(geo);
 
 			if (requested)
             {
                 UpdateTextureSet newSet;
                 newSet.slot = slot;
                 newSet.geometryName = geo->name.c_str();
-                newSet.textureName = textureName;
+                newSet.textureName = GetTextureName(a_actor, slot, texturePath);
                 newSet.srcTexturePath = texturePath;
 
                 auto [paths, inserted] = pathsBySource.try_emplace(texturePath);
@@ -690,16 +692,21 @@ namespace Mus {
 
         const bool buffersPending = !unavailableGroups.empty();
         const bool retry = buffersPending || !retryOnly.empty();
-        std::unordered_set<std::string> readyGroups;
-        for (const auto& entry : newUpdateSet)
-            if (!unavailableGroups.contains(entry.second.textureName)) readyGroups.insert(entry.second.textureName);
-        const bool contextChanged = readyGeometries != previousReadyGeometries || readyGroups != previousReadyGroups;
         if (retry) {
             // No live writes during the bounded initial retries. A changed
             // geometry context refreshes ready groups once; otherwise retry only
             // the groups not yet acknowledged by the installation callback.
             const bool fastRetry = geometryRetry.Defer(id, rootIdentity, raceID);
             if (buffersPending && fastRetry) return false;
+            // The captured batch also contains ready weld neighbors outside the requested slots.
+            std::unordered_set<RE::BSGeometry*> readyGeometries;
+            readyGeometries.reserve(newGeometryData->geometries.size());
+            for (const auto& captured : newGeometryData->geometries)
+                readyGeometries.insert(captured.geometry);
+            std::unordered_set<std::string> readyGroups;
+            for (const auto& entry : newUpdateSet)
+                if (!unavailableGroups.contains(entry.second.textureName)) readyGroups.insert(entry.second.textureName);
+            const bool contextChanged = readyGeometries != previousReadyGeometries || readyGroups != previousReadyGroups;
             std::erase_if(newUpdateSet, [&](const auto& entry) {
                 return unavailableGroups.contains(entry.second.textureName) ||
                     (!contextChanged && (buffersPending || finalReconcile) &&
@@ -842,19 +849,34 @@ namespace Mus {
                 PNS::PruneInstalledLayers(a_actorID, liveShapes);
                 // Preserve the first matching result when a geometry appears twice.
                 using ResultIterator = decltype(textures.cbegin());
-                std::unordered_map<RE::BSGeometry*, ResultIterator> resultByGeometry;
-                std::unordered_map<bSlot, ResultIterator> overlayBySlot;
-                std::unordered_map<std::string, std::unordered_map<bSlot, std::vector<ResultIterator>>> fallbackByPath;
+                using FallbackSlots = std::unordered_map<bSlot, std::vector<ResultIterator>>;
+                struct ResultIndex {
+                    std::unordered_map<RE::BSGeometry*, ResultIterator> byGeometry;
+                    std::unordered_map<bSlot, ResultIterator> overlayBySlot;
+                    std::unordered_map<std::string, FallbackSlots> fallbackByPath;
+                };
+                const auto acceptsOverlay = [](std::string_view name) {
+                    return !name.contains("vagina") && !name.contains("anus") && !name.contains("canal");
+                };
                 const bool applyOverlay = Config::GetSingleton().GetApplyOverlay();
-                if (textures.size() > 1) resultByGeometry.reserve(textures.size());
-                for (auto it = textures.cbegin(); it != textures.cend(); ++it) {
-                    if (textures.size() > 1) resultByGeometry.try_emplace(it->geometry, it);
-                    if (applyOverlay && !overlayBySlot.contains(it->slot) &&
-                        !IsContainString(it->geoName, "Vagina") && !IsContainString(it->geoName, "Anus") &&
-                        !IsContainString(it->geoName, "Canal"))
-                        overlayBySlot.emplace(it->slot, it);
-                    if (!it->texturePath.empty())
-                        fallbackByPath[lowLetter(it->texturePath)][it->slot].push_back(it);
+                const bool singleResult = textures.size() == 1;
+                std::optional<ResultIndex> index;
+                std::string singlePath, singleName;
+                bool singleOverlay = false;
+                if (singleResult) {
+                    singlePath = lowLetter(textures.front().texturePath);
+                    singleName = lowLetter(textures.front().geoName);
+                    singleOverlay = applyOverlay && acceptsOverlay(singleName);
+                } else {
+                    index.emplace();
+                    index->byGeometry.reserve(textures.size());
+                    for (auto it = textures.cbegin(); it != textures.cend(); ++it) {
+                        index->byGeometry.try_emplace(it->geometry, it);
+                        if (applyOverlay && !index->overlayBySlot.contains(it->slot) && acceptsOverlay(lowLetter(it->geoName)))
+                            index->overlayBySlot.emplace(it->slot, it);
+                        if (!it->texturePath.empty())
+                            index->fallbackByPath[lowLetter(it->texturePath)][it->slot].push_back(it);
+                    }
                 }
                 // Serialize material installation and GPU composition with the renderer.
                 MaterialLock materialLock;
@@ -873,31 +895,34 @@ namespace Mus {
                         return RE::BSVisit::BSVisitControl::kContinue;
 
                     auto found = textures.end();
-                    if (IsContainString(geo->name.c_str(), "[Ovl") || IsContainString(geo->name.c_str(), "[SOvl") || IsContainString(geo->name.c_str(), "overlay"))
+                    const auto lowerName = lowLetter(geo->name.c_str());
+                    if (IsOverlayGeometryName(lowerName))
                     {
                         if (!applyOverlay)
                             return RE::BSVisit::BSVisitControl::kContinue;
 
                         bSlot slot = 0;
-                        if (IsContainString(geo->name.c_str(), "Body"))
+                        if (lowerName.contains("body"))
                             slot = RE::BIPED_OBJECT::kBody;
-                        else if (IsContainString(geo->name.c_str(), "Hands"))
+                        else if (lowerName.contains("hands"))
                             slot = RE::BIPED_OBJECT::kHands;
-                        else if (IsContainString(geo->name.c_str(), "Feet"))
+                        else if (lowerName.contains("feet"))
                             slot = RE::BIPED_OBJECT::kFeet;
-                        else if (IsContainString(geo->name.c_str(), "overlay") || IsContainString(geo->name.c_str(), "Face"))
+                        else if (lowerName.contains("overlay") || lowerName.contains("face"))
                             slot = RE::BIPED_OBJECT::kHead;
                         else
                             return RE::BSVisit::BSVisitControl::kContinue;
 
-                        if (auto it = overlayBySlot.find(slot); it != overlayBySlot.end())
+                        if (singleResult) {
+                            if (singleOverlay && textures.front().slot == slot) found = textures.cbegin();
+                        } else if (auto it = index->overlayBySlot.find(slot); it != index->overlayBySlot.end())
                             found = it->second;
                     }
                     else
                     {
-                        if (textures.size() == 1) {
+                        if (singleResult) {
                             if (textures.front().geometry == geo) found = textures.begin();
-                        } else if (auto it = resultByGeometry.find(geo); it != resultByGeometry.end()) {
+                        } else if (auto it = index->byGeometry.find(geo); it != index->byGeometry.end()) {
                             found = it->second;
                         }
                     }
@@ -921,9 +946,16 @@ namespace Mus {
                         auto dismember = netimmerse_cast<RE::BSDismemberSkinInstance*>(skinInstance.get());
                         if (dismember)
                         {
-                            std::string texturePath = GetOriginalTexturePath(lowLetter(material->normalTexture->name.c_str()));
-                            const auto paths = fallbackByPath.find(lowLetter(texturePath));
-                            if (paths == fallbackByPath.end()) return RE::BSVisit::BSVisitControl::kContinue;
+                            const auto texturePath = lowLetter(GetOriginalTexturePath(lowLetter(material->normalTexture->name.c_str())));
+                            const FallbackSlots* fallbackSlots = nullptr;
+                            if (singleResult) {
+                                if (singlePath.empty() || texturePath != singlePath || (!lowerName.empty() && singleName == lowerName))
+                                    return RE::BSVisit::BSVisitControl::kContinue;
+                            } else {
+                                const auto path = index->fallbackByPath.find(texturePath);
+                                if (path == index->fallbackByPath.end()) return RE::BSVisit::BSVisitControl::kContinue;
+                                fallbackSlots = &path->second;
+                            }
                             const auto& partitions = dismember->GetRuntimeData();
                             for (int p = 0; p < partitions.numPartitions; ++p) {
                                 const auto part = partitions.partitions[p].slot;
@@ -935,12 +967,19 @@ namespace Mus {
                                 else if (part == 0)
                                     slot = RE::BIPED_OBJECT::kBody;
                                 else continue;
-                                const auto candidates = paths->second.find(slot);
-                                if (candidates == paths->second.end()) continue;
+                                if (singleResult) {
+                                    if (textures.front().slot == slot) {
+                                        found = textures.cbegin();
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                const auto candidates = fallbackSlots->find(slot);
+                                if (candidates == fallbackSlots->end()) continue;
                                 // Across partitions the earliest result in the original batch wins.
                                 for (auto it : candidates->second) {
                                     if (it >= found) break;
-                                    if (!IsSameString(it->geoName, geo->name.c_str())) {
+                                    if (lowerName.empty() || lowLetter(it->geoName) != lowerName) {
                                         found = it;
                                         break;
                                     }

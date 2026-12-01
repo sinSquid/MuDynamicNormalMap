@@ -227,61 +227,41 @@ namespace Mus {
 
         struct PreparedMip {
             std::uint64_t originalSize;
-            std::vector<char> bytes;
+            std::uint64_t compressedSize;
+            std::unique_ptr<char[]> bytes;
         };
         std::vector<PreparedMip> prepared;
         prepared.reserve(info.mipLevels);
         std::uint64_t decodedBytes = 0;
 		for (UINT mipLevel = 0; mipLevel < desc.MipLevels; mipLevel++) {
 			const UINT height = std::max(desc.Height >> mipLevel, 1u);
-			std::size_t blockHeight = 0;
-
             std::uint32_t rowPitch = 0;
-            std::vector<std::uint8_t> buffer;
+            int inputSize = 0;
+            std::unique_ptr<char[]> buffer;
             {
-            Shader::MapGuard mg(context, cacheTexture.Get(), mipLevel, D3D11_MAP_READ);
-			if (!mg.IsValid())
-			{
-				logger::error("Failed to map copy texture : {}", mg.GetHR());
-				return;
-			}
-
-			rowPitch = mg.GetRowPitch();
-
-			if (desc.Format == DXGI_FORMAT_BC7_UNORM || desc.Format == DXGI_FORMAT_BC3_UNORM || desc.Format == DXGI_FORMAT_BC1_UNORM)
-			{
-				blockHeight = std::size_t(height + 3) / 4;
-			}
-			else if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
-			{
-				blockHeight = height;
-			}
-			else
-			{
-				blockHeight = height;
-			}
-
-            const auto byteSize = static_cast<std::uint64_t>(rowPitch) * blockHeight;
-            if (byteSize == 0 || byteSize > 512ull * 1024 * 1024)
-                return;
-            decodedBytes += byteSize;
-            if (decodedBytes > 512ull * 1024 * 1024) return;
-            buffer.resize(static_cast<std::size_t>(byteSize));
-			for (std::size_t y = 0; y < blockHeight; y++) {
-				memcpy(buffer.data() + y * rowPitch, mg.Get<std::uint8_t>() + y * rowPitch, rowPitch);
-			}
-
+                Shader::MapGuard mg(context, cacheTexture.Get(), mipLevel, D3D11_MAP_READ);
+                if (!mg.IsValid()) {
+                    logger::error("Failed to map copy texture : {}", mg.GetHR());
+                    return;
+                }
+                rowPitch = mg.GetRowPitch();
+                const auto rows = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? height : (height + 3) / 4;
+                const auto byteSize = static_cast<std::uint64_t>(rowPitch) * rows;
+                constexpr std::uint64_t maxBytes = 512ull * 1024 * 1024;
+                if (!byteSize || byteSize > maxBytes - decodedBytes) return;
+                decodedBytes += byteSize;
+                inputSize = static_cast<int>(byteSize);
+                buffer = std::make_unique_for_overwrite<char[]>(inputSize);
+                // The cache stores RowPitch, including the padding of each mapped row.
+                std::memcpy(buffer.get(), mg.Get<std::uint8_t>(), inputSize);
             } // Unmap before CPU compression and file I/O.
-            int maxSize = LZ4_compressBound(static_cast<int>(buffer.size()));
-			std::vector<char> compressed(maxSize);
-
-			std::uint64_t compressedSize = LZ4_compress_default((const char*)buffer.data(), compressed.data(), buffer.size(), maxSize);
-
-            if (compressedSize == 0)
-                return;
-            compressed.resize(static_cast<std::size_t>(compressedSize));
+            const int maxSize = LZ4_compressBound(inputSize);
+            auto compressed = std::make_unique_for_overwrite<char[]>(maxSize);
+            const int compressedSize = LZ4_compress_default(buffer.get(), compressed.get(), inputSize, maxSize);
+            if (compressedSize <= 0) return;
             info.rowPitch.push_back(rowPitch);
-            prepared.push_back({static_cast<std::uint64_t>(buffer.size()), std::move(compressed)});
+            prepared.push_back({static_cast<std::uint64_t>(inputSize), static_cast<std::uint64_t>(compressedSize),
+                                std::move(compressed)});
         }
         if (!ValidateDiskCacheInfo(info)) return;
 
@@ -319,9 +299,9 @@ namespace Mus {
         try {
         for (UINT mipLevel = 0; mipLevel < desc.MipLevels; ++mipLevel) {
             const auto& compressed = prepared[mipLevel].bytes;
-            const std::uint64_t compressedSize = compressed.size();
+            const std::uint64_t compressedSize = prepared[mipLevel].compressedSize;
             std::filesystem::path filePath = GetCacheFileName(a_hash, mipLevel);
-            std::filesystem::create_directories(filePath.parent_path());
+            if (mipLevel == 0) std::filesystem::create_directories(filePath.parent_path());
             pending.paths.push_back(filePath);
 
 			std::ofstream ofs(filePath, std::ios::binary);
@@ -334,7 +314,7 @@ namespace Mus {
                 const std::uint64_t origSize = prepared[mipLevel].originalSize;
 				ofs.write(reinterpret_cast<const char*>(&origSize), 8);
 				ofs.write(reinterpret_cast<const char*>(&compressedSize), 8);
-				ofs.write(compressed.data(), compressedSize);
+				ofs.write(compressed.get(), compressedSize);
 				ofs.close();
 				writtenBytes += GetFileSize(filePath);
 			}
@@ -357,6 +337,7 @@ namespace Mus {
 		ofs.exceptions(std::ios::failbit | std::ios::badbit);
 		try {
 			const std::uint32_t componentCount = static_cast<std::uint32_t>(info.componentHashes.size());
+            ofs.write(reinterpret_cast<const char*>(&DiskCacheInfo::formatTag), sizeof(DiskCacheInfo::formatTag));
             ofs.write(reinterpret_cast<const char*>(&componentCount), sizeof(componentCount));
             ofs.write(reinterpret_cast<const char*>(info.componentHashes.data()), componentCount * sizeof(std::uint64_t));
 			ofs.write(reinterpret_cast<const char*>(&info.mipLevels), sizeof(info.mipLevels));
@@ -442,7 +423,16 @@ namespace Mus {
 
 	TextureResourcePtr NormalMapStore::GetDiskCache(std::uint64_t a_hash)
 	{
-        std::unique_lock ioLock(diskIOLock);
+        std::unique_lock ioLock(diskIOLock, std::try_to_lock);
+        if (!ioLock.owns_lock()) {
+            if (!Config::GetSingleton().GetDiskCache()) return nullptr;
+            if (Config::GetSingleton().GetClearDiskCache() && !diskWriter.IsWriting(a_hash)) {
+                // An unrelated transaction cannot publish this session-only entry.
+                std::lock_guard metadata(diskCacheLock);
+                if (!diskCacheInfoMap.contains(a_hash)) return nullptr;
+            }
+            ioLock.lock();
+        }
 		if (!Config::GetSingleton().GetDiskCache())
 			return nullptr;
 
@@ -477,6 +467,9 @@ namespace Mus {
 			}
 			ifs.exceptions(std::ios::failbit | std::ios::badbit);
 			try {
+                std::uint32_t formatTag = 0;
+                ifs.read(reinterpret_cast<char*>(&formatTag), sizeof(formatTag));
+                if (formatTag != DiskCacheInfo::formatTag) return nullptr;
                 std::uint32_t componentCount = 0;
                 ifs.read(reinterpret_cast<char*>(&componentCount), sizeof(componentCount));
                 if (componentCount == 0 || componentCount > 1024) return nullptr;
@@ -486,7 +479,7 @@ namespace Mus {
 				ifs.read(reinterpret_cast<char*>(&info.mipLevels), sizeof(info.mipLevels));
 				std::size_t rowPitchSize = 0;
 				ifs.read(reinterpret_cast<char*>(&rowPitchSize), sizeof(rowPitchSize));
-                const auto metadataSize = sizeof(std::uint32_t) + componentCount * sizeof(std::uint64_t) +
+                const auto metadataSize = sizeof(formatTag) + sizeof(componentCount) + componentCount * sizeof(std::uint64_t) +
                     sizeof(std::uint32_t) + sizeof(std::size_t) +
                     static_cast<std::uint64_t>(rowPitchSize) * sizeof(std::uint32_t) + 15 * sizeof(std::uint32_t);
                 if (info.mipLevels == 0 || info.mipLevels > 15 || rowPitchSize != info.mipLevels ||

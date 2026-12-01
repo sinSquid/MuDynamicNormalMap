@@ -42,6 +42,10 @@ namespace Mus {
             std::lock_guard lock(mutex);
             return active || !pending.empty();
         }
+        bool IsWriting(std::uint64_t hash) const {
+            std::lock_guard lock(mutex);
+            return active && activeHash == hash;
+        }
         // Caller serializes Pause/Resume/Stop with its lifecycle operations.
         void PauseAndDiscard() {
             std::unique_lock lock(mutex);
@@ -78,6 +82,7 @@ namespace Mus {
                     pending.pop_front();
                     pendingBytes -= item.bytes;
                     active = true;
+                    activeHash = item.hash;
                     activeBytes = item.bytes;
                 }
                 try { write(item.hash, std::move(item.resource)); }
@@ -99,6 +104,7 @@ namespace Mus {
         std::condition_variable cv;
         std::deque<Item> pending;
         std::uint64_t pendingBytes = 0, activeBytes = 0;
+        std::uint64_t activeHash = 0;
         bool active = false, paused = false, stopped = false;
         std::thread worker;
     };

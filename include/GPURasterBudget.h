@@ -17,9 +17,13 @@ namespace Mus {
         const volatile float product1 = (y[2] - y[0]) * (x[1] - x[0]);
         if (std::abs(product0 - product1) < 1e-6f) return true;
         const auto span = [](const float (&v)[3]) {
-            const auto low = static_cast<int>(std::floor(std::min({v[0], v[1], v[2]})));
-            const auto high = static_cast<int>(std::ceil(std::max({v[0], v[1], v[2]})));
-            return static_cast<std::uint64_t>(high - low + 1);
+            const float low = std::min({v[0], v[1], v[2]});
+            const float high = std::max({v[0], v[1], v[2]});
+            const int truncatedLow = static_cast<int>(low);
+            const int truncatedHigh = static_cast<int>(high);
+            // Within the checked pixel range every truncated integer is exactly representable.
+            return static_cast<std::uint64_t>(truncatedHigh - truncatedLow + 1 +
+                (static_cast<float>(truncatedLow) > low) + (static_cast<float>(truncatedHigh) < high));
         };
         const auto spanX = span(x), spanY = span(y);
         const auto samples = spanX * spanY;
