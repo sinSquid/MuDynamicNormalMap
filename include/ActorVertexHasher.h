@@ -23,6 +23,7 @@ namespace Mus {
         bool HasPendingDetection() const { return detectionGate.Busy(); }
         void PauseForMenuApply(bool paused) { tuningPaused.store(paused); }
         void ResetRegistrations(); // Called on the frame thread after detection has drained.
+        std::optional<bool> ScanAfterScene(RE::Actor* actor);
 
 		class Hash {
 		public:
@@ -70,7 +71,7 @@ namespace Mus {
         std::atomic<bool> tuningPaused = false;
 		void CheckingActorHash();
         void WaitForPendingDetection();
-		bool GetHash(RE::Actor* a_actor, GeometryHashData& scan);
+		bool GetHash(RE::Actor* a_actor, GeometryHashData& scan, bool* unavailable = nullptr);
 
 		SingleFlightGate detectionGate;
         std::atomic<bool> detectionStopped = false;

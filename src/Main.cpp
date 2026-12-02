@@ -216,12 +216,14 @@ namespace {
 
                 // Skyrim game events.
                 case SKSE::MessagingInterface::kNewGame: // Player starts a new game from main menu.
+                    Mus::TaskManager::GetSingleton().ResetSessionUpdates();
                     Mus::Papyrus::ClearActorOverrides();
                     kNewGameFunction();
                     break;
                 case SKSE::MessagingInterface::kPreLoadGame: // Player selected a game to load, but it hasn't loaded yet.
-                    Mus::Papyrus::ClearActorOverrides();
                     Mus::IsSaveLoading.store(true);
+                    Mus::TaskManager::GetSingleton().ResetSessionUpdates();
+                    Mus::Papyrus::ClearActorOverrides();
                     // Data will be the name of the loaded save.
                     break;
                 case SKSE::MessagingInterface::kPostLoadGame: // Player's selected save game has finished loading.

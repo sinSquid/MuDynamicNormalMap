@@ -1,4 +1,5 @@
 #include "ActorVertexHasher.h"
+#include "Lifecycle.h"
 
 namespace Mus {
     ActorVertexHasher::~ActorVertexHasher() {
@@ -26,6 +27,21 @@ namespace Mus {
         { std::lock_guard lock(blockActorsLock); blockActors.clear(); }
     }
 
+    std::optional<bool> ActorVertexHasher::ScanAfterScene(RE::Actor* actor) {
+        if (detectionGate.Busy()) return std::nullopt;
+        std::lock_guard lock(actorHashLock);
+        const auto it = actorHash.find(actor->formID);
+        if (it == actorHash.end()) return false;
+        auto& data = it->second;
+        const auto registered = data.hash.size();
+        bool unavailable = false;
+        // If the scene replaced a registered shape, let the normal update
+        // path capture and register the new mesh rather than hashing old data.
+        const bool complete = GetHash(actor, data, &unavailable);
+        const bool changed = std::exchange(data.refreshPending, false);
+        return !complete || unavailable || changed || registered != data.hash.size();
+    }
+
 	void ActorVertexHasher::onEvent(const FrameEvent& e)
 	{
         const bool loading = IsSaveLoading.load() || IsInLoading.load();
@@ -44,7 +60,8 @@ namespace Mus {
 			return;
 		if (detectionGate.Busy())
 			return;
-        if (Config::GetSingleton().GetRealtimeDetectOnBackGround()) foregroundCycle.Reset();
+        if (Config::GetSingleton().GetRealtimeDetectOnBackGround() && !TaskManager::GetSingleton().ChecksSceneRefresh())
+            foregroundCycle.Reset();
         const bool startingPass = !foregroundCycle.Active();
 		if (startingPass && lastTickTime + Config::GetSingleton().GetDetectTickMS() > currentTime)
 			return;
@@ -147,26 +164,38 @@ namespace Mus {
 		auto cameraPosition = camera->GetRuntimeData2().pos;
 
         const auto tuning = Config::GetSingleton().GetRuntimeTuning();
+        auto& taskManager = TaskManager::GetSingleton();
+        const bool background = tuning->RealtimeDetectOnBackGround;
+        const bool checkScenes = taskManager.ChecksSceneRefresh();
+        const auto session = PNS::SessionGeneration();
         const float detectDistanceSquared = tuning->detectDistance * tuning->detectDistance;
-		auto actorHashFunc = [&, funcName, cameraPosition, tuning, detectDistanceSquared](const RE::FormID& id, GeometryHashData& data, std::size_t* hashes = nullptr) {
+        const auto inRange = [cameraPosition, detectDistanceSquared](RE::Actor* actor) {
+            return IsPlayer(actor->formID) || detectDistanceSquared <= floatPrecision ||
+                cameraPosition.GetSquaredDistance(actor->loadedData->data3D->world.translate) <= detectDistanceSquared;
+        };
+		auto actorHashFunc = [this, funcName, inRange, background, checkScenes, session](const RE::FormID& id, GeometryHashData& data, std::size_t* hashes = nullptr) {
 			if (data.hash.empty()) return false;
             RE::NiPointer<RE::Actor> actor = RE::NiPointer(GetFormByID<RE::Actor*>(id));
             if (IsInvalidActor(actor.get()))
 			{
 				return false;
 			}
-			if (Config::GetSingleton().GetActorVertexHasherTime2())
-				PerformanceLog(funcName + "::" + GetHexStr(id), false, true);
-
+            if (!inRange(actor.get())) return true;
+            if (checkScenes) {
+                auto& tasks = TaskManager::GetSingleton();
+                if (background ? tasks.DeferSceneScanIfHeld(id) : tasks.DeferSceneRefresh(actor.get(), true))
+                    return true;
+            }
 			if (IsBlocked(actor->formID))
 				return true;
-			if (!IsPlayer(actor->formID) && (detectDistanceSquared > floatPrecision && cameraPosition.GetSquaredDistance(actor->loadedData->data3D->world.translate) > detectDistanceSquared))
-                return true;
+			if (Config::GetSingleton().GetActorVertexHasherTime2())
+				PerformanceLog(funcName + "::" + GetHexStr(id), false, true);
             if (hashes) ++*hashes;
             if (!GetHash(actor.get(), data)) return true;
             if (data.hash.empty()) return false;
             if (data.refreshPending) {
-                TaskManager::GetSingleton().RegisterDelayTask([id]() {
+                TaskManager::GetSingleton().RegisterDelayTask([id, session]() {
+                    if (session != PNS::SessionGeneration() || IsSaveLoading.load()) return;
                     auto actor = GetFormByID<RE::Actor*>(id);
                     if (IsInvalidActor(actor))
                         return;
@@ -180,7 +209,44 @@ namespace Mus {
             return true;
 		};
 
-		if (Config::GetSingleton().GetRealtimeDetectOnBackGround())
+        if (background && checkScenes) {
+            std::array<RE::FormID, 4> batch{};
+            std::size_t count = 0;
+            if (!foregroundCycle.Active()) {
+                std::lock_guard lock(blockActorsLock);
+                blockActors.clear();
+            }
+            {
+                std::lock_guard lock(actorHashLock);
+                if (!foregroundCycle.Active()) foregroundCycle.Begin(actorHash);
+                for (unsigned inspected = 0; inspected < 32 && count < batch.size(); ++inspected) {
+                    const auto it = foregroundCycle.TakeNext(actorHash);
+                    if (it == actorHash.end()) break;
+                    auto* actor = GetFormByID<RE::Actor*>(it->first);
+                    if (IsInvalidActor(actor) || it->second.hash.empty()) {
+                        actorHash.erase(it);
+                        continue;
+                    }
+                    // Faction membership is queried on the frame thread.
+                    if (inRange(actor) && !taskManager.DeferSceneRefresh(actor, true) && !IsBlocked(actor->formID))
+                        batch[count++] = actor->formID;
+                }
+            }
+            if (!count) return;
+            auto ticket = detectionGate.TryAcquire();
+            if (!ticket) return;
+            pendingDetection = backGroundWorkerThreads->submitAsync(
+                [this, actorHashFunc, batch, count, session, ticket = std::move(ticket)]() mutable {
+                    auto activeTicket = std::move(ticket);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (IsSaveLoading.load() || session != PNS::SessionGeneration()) break;
+                        std::lock_guard lock(actorHashLock);
+                        const auto it = actorHash.find(batch[i]);
+                        if (it != actorHash.end() && !actorHashFunc(it->first, it->second)) actorHash.erase(it);
+                    }
+                });
+        }
+		else if (background)
 		{
             auto ticket = detectionGate.TryAcquire();
             if (!ticket)
@@ -243,7 +309,7 @@ namespace Mus {
 		}
 	}
 
-	bool ActorVertexHasher::GetHash(RE::Actor* a_actor, GeometryHashData& scan)
+	bool ActorVertexHasher::GetHash(RE::Actor* a_actor, GeometryHashData& scan, bool* unavailable)
 	{
 		if (IsInvalidActor(a_actor))
 			return false;
@@ -286,6 +352,8 @@ namespace Mus {
                     hash.SetCheckTexture(false);
                     scan.refreshPending = true;
                 }
+            } else if (unavailable) {
+                *unavailable = true;
             }
 			return RE::BSVisit::BSVisitControl::kContinue;
 		});

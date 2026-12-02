@@ -63,6 +63,7 @@ namespace Mus {
         bool GPUEnable = true;
         int GPUDeviceIndex = -1;
         bool GPUForceSync = false;
+        bool DeferDuringSexLab = false;
         bool UpdateDistanceVramSave = false;
         bool UseMipMap = true;
         int AutoTaskQ = 3;

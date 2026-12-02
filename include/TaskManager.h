@@ -2,6 +2,7 @@
 #include "AsyncWork.h"
 #include "Condition.h"
 #include "GeometryRetry.h"
+#include "SceneRefreshQueue.h"
 #include <future>
 #include <optional>
 #include "RuntimeTuning.h"
@@ -26,6 +27,11 @@ namespace Mus {
 		}
 
 		void Init();
+        void ResetSessionUpdates();
+        bool SceneRefreshEnabled() const;
+        bool ChecksSceneRefresh() const;
+        bool DeferSceneRefresh(RE::Actor* actor, bool skippedScan = false);
+        bool DeferSceneScanIfHeld(RE::FormID id);
         using MenuApplyCompletion = std::function<void(bool, const std::string&)>;
         // Called on the SKSE main thread; frame processing waits for a safe apply boundary.
         void QueueMenuApply(const RuntimeTuning& tuning, MenuApplyCompletion completion);
@@ -85,7 +91,8 @@ namespace Mus {
 
 		bool QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot,
             const ConditionManager::Condition& condition);
-		void QUpdateNormalMapImpl(RE::FormID a_actorID, std::string a_actorName, GeometryDataPtr a_geoData, UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot);
+		void QUpdateNormalMapImpl(RE::FormID a_actorID, std::string a_actorName, GeometryDataPtr a_geoData,
+            UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot, bSlotbit slots);
 
 		void RunManageResource(bool isImminently);
 		bool RemoveNormalMap(RE::Actor* a_actor);
@@ -117,6 +124,11 @@ namespace Mus {
         void FinishMenuApply(bool success, const std::string& status);
         void WaitForComputations();
         void PruneCompletedComputations();
+        void RunSceneRefreshes();
+        RE::TESFaction* sexLabAnimatingFaction = nullptr;
+        SceneRefreshQueue sceneRefresh;
+        std::atomic<bool> sceneRefreshTracking{false};
+        RE::FormID sceneRefreshCursor = 0;
         std::atomic<bool> stoppingComputations = false;
         std::vector<std::future<void>> pendingComputations;
 		FrameTaskQueue delayTasks;

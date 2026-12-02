@@ -87,7 +87,7 @@ struct Scanner {
     bool IsInvalidActor(RE::Actor* a) { return !a; }
     bool CanDetectGeometry(RE::BSGeometry* mesh) { return mesh->eligible; }
     bool Old(RE::Actor*, BaselineRegistry&);
-    bool New(RE::Actor*, GeometryHashData&);
+    bool New(RE::Actor*, GeometryHashData&, bool* = nullptr);
 };
 """
 checks = r"""
