@@ -1,11 +1,14 @@
 #pragma once
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <functional>
 #include <span>
+#include <vector>
 #include <unordered_set>
 
 namespace PNS {
     bool HasDinoBridge();
+    bool DeferLayerRestore(RE::Actor* actor, std::function<void()> resume);
     // Main/game thread only. Restore never writes into a shared NiTexture wrapper.
     bool HasInstalledLayer(RE::FormID actorID);
     bool OwnsInstalledGeometry(RE::FormID actorID, RE::BSGeometry* geometry);
@@ -14,7 +17,7 @@ namespace PNS {
     bool RetireInstalledGeometry(RE::FormID actorID, RE::BSGeometry* geometry);
     bool RestoreInstalledLayer(RE::Actor* actor);
     RE::NiSourceTexturePtr ResolveRestoredBase(RE::NiSourceTexture* savedBase);
-    void RestoreDisabledDebugLayers();
+    bool RestoreDisabledDebugLayers(RE::FormID actorID);
     void ForgetInstalledLayer(RE::FormID actorID);
     void ClearInstalledLayers();
     void PruneInstalledLayers(RE::FormID actorID, const std::unordered_set<RE::BSGeometry*>& live);
@@ -34,9 +37,15 @@ namespace PNS {
     unsigned MuUpdateDelayFrames();
     bool QueueMuSlots(RE::Actor* actor, std::uint32_t slots);
     bool QueueMuBody(RE::Actor* actor);
+    struct BodyMask {
+        std::size_t profile = 0;
+        bool tangent = false;
+        std::vector<std::uint8_t> pixels;
+    };
+    BodyMask PrepareBodyMask(RE::Actor* actor, std::span<RE::BSGeometry* const> identities);
     // The result geometry is an identity token from a background job.
     // Resolve it against the current 3D before reading mesh data.
-    void ComposeMuBody(RE::Actor* actor, std::span<RE::BSGeometry* const> identities,
+    void ComposeMuBody(RE::Actor* actor, const BodyMask& prepared,
         Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& view,
         std::string_view sourcePath = {}, bool dinoBase = false);

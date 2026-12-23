@@ -9,6 +9,8 @@ start = s.index('const auto rejectTexture', s.index('void ObjectNormalMapUpdater
 post = s[start:s.index('const bool isSecondGPU', start)]
 prefix=r"""
 #include <algorithm>
+#include "TextureInputRetries.h"
+using Mus::TextureInputRetries;
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -53,16 +55,21 @@ def method(code):
     # Game geometry identities are represented by integers in this standalone test.
     code=code.replace("RE::BSGeometry*", "int")
     return '''void Actual(bool gpuGeneration,UpdateResult& results,ResourceDatas& resourceDatas,MergedTextureGeometries& mergedTextureGeometries,
-        std::unordered_set<int>& failedCopyResources,const std::unordered_set<const Texture*>& compressionFallbacks){
+        std::unordered_set<int>& failedCopyResources,const std::unordered_set<const Texture*>& compressionFallbacks, std::vector<std::pair<int,NormalMapResult>> requested={}){
         void* device=nullptr;void* context=nullptr;
+        std::unordered_set<std::string> incomplete{"0"};
+        if(requested.empty())for(const auto& result:results)
+            if(!result.existResource)requested.emplace_back(result.geometry,result);
     '''+code+'''for(const auto& result:results)
         if(!result.existResource&&!failedCopyResources.contains(result.geometry)&&!mergedTextureGeometries.contains(result.geometry)) publishResource(result);
     }\n'''
 suffix=r"""
 void Reference(UpdateResult& results,ResourceDatas& resources,MergedTextureGeometries& merged,
         std::unordered_set<int>& failed,const std::unordered_set<const Texture*>& fallbacks) {
-    auto reject=[&](const auto& failedTexture){
-        for(const auto& result:results)if(result.texture==failedTexture)failed.insert(result.geometry);
+    auto reject=[&](const auto& rejected){
+        for(const auto& result:results)
+            if (result.texture==rejected.texture || (!result.existResource && result.textureName==rejected.textureName))
+                failed.insert(result.geometry);
     };
     std::vector<NormalMapResult*> order;
     for(auto& result:results)order.push_back(&result);
@@ -76,13 +83,13 @@ void Reference(UpdateResult& results,ResourceDatas& resources,MergedTextureGeome
                src->geometry==dst->geometry||src->textureName!=dst->textureName||src->vertexCount>dst->vertexCount)continue;
             auto it=std::find_if(resources.begin(),resources.end(),[&](const auto& r){return r->geometry==src->geometry;});
             if(it==resources.end()||!MergeTexture(nullptr,nullptr,*it,dst->texture->image.get(),src->texture->image.get())){
-                reject(dst->texture);reject(src->texture);break;
+                reject(*dst);reject(*src);break;
             }
             src->texture=dst->texture;merged.insert(src->geometry);
         }
     }
     for(const auto& result:results){
-        if(result.existResource||failed.contains(result.geometry)||merged.contains(result.geometry)||fallbacks.contains(result.texture.get()))continue;
+        if(result.textureName=="0"||result.existResource||failed.contains(result.geometry)||merged.contains(result.geometry)||fallbacks.contains(result.texture.get()))continue;
         std::vector<std::uint64_t> hashes;
         for(const auto& alias:results)if(!alias.existResource&&alias.texture==result.texture)hashes.push_back(alias.hash);
         std::sort(hashes.begin(),hashes.end());hashes.erase(std::unique(hashes.begin(),hashes.end()),hashes.end());
@@ -137,6 +144,20 @@ Run Exercise(unsigned seed,bool reference,bool gpu,int boundary=0) {
 int main(){
     unsigned cases=0;
     for(bool gpu:{false,true}){
+        // A failed allocation removed one output before merge. No fragment
+        // of its group may be published, but an unrelated group is still valid.
+        {
+            NormalMapResult a{10,10,101,"body","a",std::make_shared<Texture>(10)};
+            NormalMapResult b{20,10,102,"body","b",std::make_shared<Texture>(20)};
+            NormalMapResult c{30,10,103,"hands","c",std::make_shared<Texture>(30)};
+            UpdateResult results{a,c}; ResourceDatas resources;
+            MergedTextureGeometries merged; std::unordered_set<int> failed;
+            auto& published = NormalMapStore::GetSingleton().published;
+            published.clear();
+            Actual(gpu,results,resources,merged,failed,{},{{10,a},{20,b},{30,c}});
+            assert(failed.contains(10)&&!failed.contains(30));
+            assert(published.size()==1 && published[0].first==103);
+        }
         std::array<int,4> order{10,20,30,40};
         do{
             UpdateResult results;ResourceDatas resources;MergedTextureGeometries merged;

@@ -75,12 +75,20 @@ namespace PNS {
         {
             std::lock_guard lock(mutex_);
             const auto found = trackedActors_.find(id);
-            if (found == trackedActors_.end() || !found->second.TakeRestore(request)) return;
+            if (found == trackedActors_.end() || !found->second.restoreQueued ||
+                found->second.restoreRequest != request) return;
         }
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
         if (!actor || !actor->Is3DLoaded()) {
             RemoveActor(id);
             return;
+        }
+        // Keep the ticket queued throughout the scene, so polls cannot duplicate it.
+        if (DeferLayerRestore(actor, [this, id, session, request] { RunRestore(id, session, request); })) return;
+        {
+            std::lock_guard lock(mutex_);
+            const auto found = trackedActors_.find(id);
+            if (found == trackedActors_.end() || !found->second.TakeRestore(request)) return;
         }
         // No actor-state mutex is held while restoring renderer-owned resources.
         bool restored = false;

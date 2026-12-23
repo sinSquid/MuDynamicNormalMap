@@ -35,6 +35,8 @@ def body(source, name):
 
 prefix = r"""
 #include <algorithm>
+#include "TextureInputRetries.h"
+using Mus::TextureInputRetries;
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -68,7 +70,7 @@ namespace Shader { struct RasterShaderInfo { std::uint64_t bytecodeHash; bool us
 using GeometryIndex = std::unordered_map<RE::BSGeometry*, GeometryData::GeometriesInfo*>;
 struct UpdateTextureSet {
     unsigned slot;
-    std::string geometryName, textureName, srcTexturePath, detailTexturePath;
+    std::string geometryName, textureName, srcTexturePath, detailTexturePath, overlayTexturePath, maskTexturePath;
     bool operator==(const UpdateTextureSet&) const = default;
 };
 using UpdateSet = std::vector<std::pair<RE::BSGeometry*, UpdateTextureSet>>;
@@ -89,6 +91,7 @@ struct NormalMapResult {
     TextureResourcePtr texture;
     std::uint64_t hash = 0;
     bool existResource = false, diskCache = false;
+    std::size_t auxiliaryKey = 0;
     Mus::TextureMergePriority mergePriority;
     bool operator==(const NormalMapResult&) const = default;
 };
@@ -189,7 +192,10 @@ int main() {
         }
         Check(ua == ub, "remaining updates/order", seed);
         for (std::size_t i = initial.size(); i < ra.size(); ++i)
+        {
             ra[i].mergePriority.materialAndGeometry = ra[i].hash;
+            ra[i].auxiliaryKey = TextureInputRetries::AuxiliaryKey(UpdateTextureSet{0, "", "", "", "detail"});
+        }
         Check(ra == rb, "cache results/order/aliases", seed);
         Check(ma == mb, "merged geometries", seed);
         Check(calls == store.calls, "cache lookup sequence", seed);

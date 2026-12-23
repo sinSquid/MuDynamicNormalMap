@@ -12,6 +12,19 @@ namespace Mus {
         bool parallelRaster;
     };
 
+    // Classification can split one scheduled task into several dispatches.
+    // Only resolution-based batches pay the worker cooldown.
+    template <class Submit>
+    void ForEachRasterBatch(std::span<const GPURasterChunk> chunks, std::uint32_t maxTriangles, Submit submit) {
+        while (!chunks.empty()) {
+            std::size_t count = 1;
+            while (count < chunks.size() &&
+                (chunks[count].indicesEnd - chunks.front().indicesStart) / 3 <= maxTriangles) ++count;
+            submit(chunks.first(count));
+            chunks = chunks.subspan(count);
+        }
+    }
+
     // Classify shader-sized blocks, then coalesce adjacent blocks of the same
     // kind. This bounds wasted wide dispatch lanes to 63 small triangles near
     // a large one without turning alternating inputs into one dispatch per face.

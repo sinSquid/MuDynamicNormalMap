@@ -3,8 +3,8 @@ from pathlib import Path
 import sys
 root = Path(__file__).resolve().parents[1]
 source = (root / "src/TaskManager.cpp").read_text(encoding="utf-8-sig")
-build = source[source.index("using ResultIterator ="):source.index("// Serialize material installation")]
-install = source[source.index("auto found = textures.end();", source.index("// Serialize material installation")):]
+build = source[source.index("using ResultIterator ="):source.index("// Only mesh snapshots")]
+install = source[source.index("ResultIterator found = textures.end();", source.index("// Serialize material installation")):]
 overlay_start = install.index("if (singleResult)")
 overlay = install[overlay_start:install.index("\n                    }", overlay_start)]
 direct_start = install.index("if (singleResult)", overlay_start + len(overlay))

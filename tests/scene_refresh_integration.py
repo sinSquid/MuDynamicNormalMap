@@ -56,7 +56,8 @@ struct TaskManager {
     std::atomic<bool> sceneRefreshTracking{false};
     SceneRefreshQueue sceneRefresh;
     std::map<RE::FormID,bSlotbit> updateSlotQueue;
-    std::map<RE::FormID,int> pendingBufferGroups;
+    std::map<RE::FormID,int> pendingBufferGroups, actorRestores, inputRetries;
+    RE::FormID restoreCursor=0;
     std::optional<RE::FormID> priorityQueuedActor;
     mutable std::mutex updateSlotQueueLock;
     Retry geometryRetry;
@@ -66,6 +67,9 @@ struct TaskManager {
     void ResetSessionUpdates();
     bool DeferSceneScanIfHeld(RE::FormID);
     bool DeferSceneRefresh(RE::Actor*,bool=false);
+    bool HoldLayerRestore(RE::Actor*, std::function<void()>);
+    std::function<void()> delayed;
+    void RegisterDelayTask(std::function<void()> task) { assert(!delayed); delayed=std::move(task); }
     void RunSceneRefreshes();
 };
 """
@@ -77,6 +81,11 @@ int main() {
     first.active=true;
     tasks.updateSlotQueue[first.formID]=body;
     assert(tasks.DeferSceneRefresh(&first));
+    unsigned restores=0;
+    assert(tasks.HoldLayerRestore(&first,[&] {
+        std::lock_guard lock(tasks.updateSlotQueueLock);
+        ++restores;
+    }));
     assert(tasks.DeferSceneScanIfHeld(first.formID));
     assert(tasks.updateSlotQueue.empty());
     assert(tasks.sceneRefresh.MergeHeld(first.formID,TaskManager::kHead));
@@ -97,12 +106,17 @@ int main() {
     testNow+=SceneRefreshQueue::settleTime;
     tasks.RunSceneRefreshes();
     assert(tasks.DeferSceneScanIfHeld(first.formID) && detector.scans==0);
+    assert(restores==0);
     first.loaded=true;
     tasks.RunSceneRefreshes();
     assert(tasks.updateSlotQueue.at(first.formID)==(body|TaskManager::kHead) && detector.scans==1);
+    assert(restores==0 && tasks.delayed);
+    auto resume=std::move(tasks.delayed);
+    resume();
+    assert(restores==1);
     tasks.updateSlotQueue.clear();
     tasks.RunSceneRefreshes();
-    assert(tasks.updateSlotQueue.empty() && detector.scans==1);
+    assert(tasks.updateSlotQueue.empty() && detector.scans==1 && restores==1);
 
     first.active=true;
     assert(tasks.DeferSceneRefresh(&first,true));

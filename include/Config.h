@@ -432,6 +432,6 @@ namespace Mus {
         return instance;
     }
     void InitialSetting();
-    bool SetImmediately(bool a_Immediately);
+    bool SetImmediately(bool entering, bool pendingUpdates);
 
 }

@@ -92,31 +92,24 @@ namespace PNS {
         ForgetInstalledGeometry(actorID, geometry);
         return retired;
     }
-    void RestoreDisabledDebugLayers() {
-        bool hasDebug = false;
-        for (const auto& [id, records] : layers) {
-            if (std::ranges::any_of(records, [](const auto& layer) { return bool(layer.debugDiffuse); })) {
-                hasDebug = true;
-                break;
-            }
-        }
-        if (!hasDebug) return;
+    bool RestoreDisabledDebugLayers(RE::FormID actorID) {
+        const auto found = layers.find(actorID);
+        if (found == layers.end() || std::ranges::none_of(found->second,
+                [](const auto& layer) { return bool(layer.debugDiffuse); })) return true;
         auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
-        if (!renderer) return;
+        if (!renderer) return false;
         renderer->Lock();
         struct Unlock { RE::BSGraphics::Renderer* renderer; ~Unlock() { renderer->Unlock(); } } unlock{renderer};
-        for (auto it = layers.begin(); it != layers.end();) {
-            std::erase_if(it->second, [&](auto& layer) {
-                if (!layer.debugDiffuse) return false;
-                RestoreDebugDiffuse(layer, layer.geometry.get(), Material(layer.geometry.get()));
-                layer.debugDiffuse.reset();
-                layer.originalDiffuse.reset();
-                layer.diffuseSource.clear();
-                return !layer.base;
-            });
-            if (it->second.empty()) it = layers.erase(it);
-            else ++it;
-        }
+        std::erase_if(found->second, [&](auto& layer) {
+            if (!layer.debugDiffuse) return false;
+            RestoreDebugDiffuse(layer, layer.geometry.get(), Material(layer.geometry.get()));
+            layer.debugDiffuse.reset();
+            layer.originalDiffuse.reset();
+            layer.diffuseSource.clear();
+            return !layer.base;
+        });
+        if (found->second.empty()) layers.erase(found);
+        return true;
     }
     void ForgetInstalledLayer(RE::FormID actorID) { layers.erase(actorID); }
     void ClearInstalledLayers() { layers.clear(); }

@@ -228,8 +228,14 @@ namespace Mus {
         return selected;
     }
 
+    namespace {
+        struct LoadingOverride { bool immediate, noSplit, secondary; };
+        // Loading events and settings changes run on the game thread.
+        std::optional<LoadingOverride> loadingOverride;
+    }
     void InitialSetting()
     {
+        loadingOverride.reset();
         Shader::ShaderManager::GetSingleton().SetSearchSecondGPU(Config::GetSingleton().GetGPUDeviceIndex() != 0);
         ObjectNormalMapUpdater::GetSingleton().ClearGeometryResourceData();
 
@@ -516,53 +522,34 @@ namespace Mus {
                 NiNodeEvent->RemoveEventSink(&Mus::ActorVertexHasher::GetSingleton());
         }
     }
-    bool SetImmediately(bool a_Immediately)
+    bool SetImmediately(bool entering, bool pendingUpdates)
     {
-        if (!Config::GetSingleton().GetProcessingInLoading())
-            return true;
-        static std::atomic<bool> isImmediately_ = isImmediately.load();
-        static std::atomic<bool> isNoSplitGPU_ = isNoSplitGPU.load();
-        static std::atomic<bool> isSecondGPUEnabled_ = isSecondGPUEnabled.load();
-        if (a_Immediately)
-        {
-            if (ObjectNormalMapUpdater::GetSingleton().GetCount() > 0)
-            {
-                logger::warn("Some normalmaps are still being updated... so GPU cannot be switched");
-                return false;
-            }
-            else if (Config::GetSingleton().GetProcessingInLoadingWithMainGPU())
-            {
-                isImmediately_ = isImmediately.load();
-                isImmediately = a_Immediately;
-                isSecondGPUEnabled_ = isSecondGPUEnabled.load();
-                isSecondGPUEnabled = !a_Immediately;
-            }
+        auto& config = Config::GetSingleton();
+        if (entering) {
+            if (loadingOverride || !config.GetProcessingInLoading() || !config.GetProcessingInLoadingWithMainGPU())
+                return true;
+        } else if (!loadingOverride) return true;
+        // A claimed actor may still be preparing geometry before entering the GPU updater.
+        if (pendingUpdates || ObjectNormalMapUpdater::GetSingleton().GetCount() > 0) {
+            logger::warn("Deferring GPU switch while normal maps are being updated");
+            return false;
         }
-        else
-        {
-            if (ObjectNormalMapUpdater::GetSingleton().GetCount() > 0)
-            {
-                logger::warn("Some normalmaps are still being updated... so GPU cannot be switched");
-                return false;
-            }
-            else if (Config::GetSingleton().GetProcessingInLoadingWithMainGPU())
-            {
-                isImmediately = isImmediately_.load();
-                isSecondGPUEnabled = isSecondGPUEnabled_.load();
-            }
-        }
-        if (isImmediately != isImmediately_)
-        {
-            currentProcessingThreads = processingThreadsFull;
-            currentActorThreads = actorThreadsFull;
-            isNoSplitGPU_ = isNoSplitGPU.load();
+        if (entering) {
+            loadingOverride = LoadingOverride{isImmediately.load(), isNoSplitGPU.load(), isSecondGPUEnabled.load()};
+            isImmediately = true;
             isNoSplitGPU = true;
-        }
-        else
-        {
+            isSecondGPUEnabled = false;
+            if (!loadingOverride->immediate) {
+                currentProcessingThreads = processingThreadsFull;
+                currentActorThreads = actorThreadsFull;
+            }
+        } else {
             currentProcessingThreads = processingThreads;
             currentActorThreads = actorThreads;
-            isNoSplitGPU = isNoSplitGPU_.load();
+            isImmediately = loadingOverride->immediate;
+            isNoSplitGPU = loadingOverride->noSplit;
+            isSecondGPUEnabled = loadingOverride->secondary;
+            loadingOverride.reset();
         }
         return true;
     }

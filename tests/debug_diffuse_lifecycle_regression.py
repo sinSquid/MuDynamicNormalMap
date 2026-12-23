@@ -79,7 +79,9 @@ int main(){
  clone.diffuseTexture=&albedo;put(clone);gd.resourceView=&foreign;
  assert(!RetireInstalledGeometry(9,&g)&&clone.diffuseTexture.get()==&applied);
  gd.resourceView=&a;clone.diffuseTexture=&albedo;
- put(clone);RestoreDisabledDebugLayers();
+ put(clone);
+ assert(RestoreDisabledDebugLayers(10) && clone.diffuseTexture.get()==&applied);
+ assert(RestoreDisabledDebugLayers(9));
  assert(layers.empty()&&clone.diffuseTexture.get()==&albedo);
  put(clone);set.diffusePath="other-skin.dds";
  assert(!RetireInstalledGeometry(9,&g)&&clone.diffuseTexture.get()==&applied);
@@ -89,7 +91,7 @@ int main(){
  clone.normalTexture=&applied;clone.diffuseTexture=&applied;
  RecordInstalledLayer(&actor,&g,&clone,&applied,&albedo,&applied,&other);
  assert(HasInstalledLayer(9)&&OwnsInstalledGeometry(9,&g));
- RestoreDisabledDebugLayers();
+ assert(RestoreDisabledDebugLayers(9));
  assert(HasInstalledLayer(9)&&clone.normalTexture.get()==&applied&&clone.diffuseTexture.get()==&other);
  assert(RestoreInstalledLayer(&actor)&&clone.normalTexture.get()==&albedo&&clone.diffuseTexture.get()==&other&&layers.empty());
  std::cout<<"PASS ordinary/positive-layer debug, repeated install, named alias, clone, external takeover, clear and unload\n";

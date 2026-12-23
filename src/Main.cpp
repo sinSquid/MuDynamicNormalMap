@@ -184,7 +184,8 @@ namespace {
 		Mus::g_quitGameEventDispatcher.addListener(&Mus::ObjectNormalMapUpdater::GetSingleton());
 
         Mus::TaskManager::GetSingleton().Init();
-        Mus::ObjectNormalMapUpdater::GetSingleton().Init();
+        if (!Mus::ObjectNormalMapUpdater::GetSingleton().Init())
+            logger::error("GPU normal map initialization failed. Check the device and compute shaders before reloading.");
     }
 
     void kNewGameFunction()

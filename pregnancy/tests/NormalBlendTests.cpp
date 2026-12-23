@@ -46,6 +46,12 @@ namespace {
             auto mask=RasterizePregnancyMask(vertices,indices,{});Require(!mask.empty(),"mesh mask exists for UV layout");
             const unsigned cx=unsigned((u+0.075f)*256),cy=unsigned((0.2f+(69-60)/25.0f*0.6f)*256);
             Require(mask[cy*256+cx]>230,"belly center selected");Require(mask[0]==0,"outside body unaffected");
+            for (float shift : {-1.0f, 1.0f}) {
+                auto moved = vertices;
+                for (auto& v : moved) { v.u += shift; v.v -= shift; }
+                auto shifted = RasterizePregnancyMask(moved, indices, {});
+                Require(shifted.size()==mask.size() && shifted[cy*256+cx]>230,"periodic mask center");
+            }
             for(auto& v:vertices) v.y=-5;Require(RasterizePregnancyMask(vertices,indices,{}).empty(),"back is excluded");
         }
         Require(RasterizePregnancyMask({},indices,{}).empty(),"empty geometry");

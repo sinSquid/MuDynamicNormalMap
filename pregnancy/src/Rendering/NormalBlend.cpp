@@ -23,16 +23,29 @@ namespace PNS::Rendering {
         auto edge = [](float ax, float ay, float bx, float by, float px, float py) {
             return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
         };
+        // Project in the original period. Wrapping individual vertices would
+        // stretch triangles crossing a tile boundary across the whole mask.
+        const int extent = static_cast<int>(size);
+        std::uint64_t remaining = std::max<std::uint64_t>(16ull << 20, 64ull * size * size);
         for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
             if (indices[i] >= vertices.size() || indices[i+1] >= vertices.size() || indices[i+2] >= vertices.size()) continue;
             const auto& a = vertices[indices[i]]; const auto& b = vertices[indices[i+1]]; const auto& c = vertices[indices[i+2]];
             const float area = edge(a.u, a.v, b.u, b.v, c.u, c.v);
             if (std::abs(area) < 1e-10f) continue;
-            int x0 = static_cast<int>(std::floor(std::clamp(std::min({a.u,b.u,c.u}), 0.0f, 1.0f) * size));
-            int x1 = static_cast<int>(std::ceil(std::clamp(std::max({a.u,b.u,c.u}), 0.0f, 1.0f) * size));
-            int y0 = static_cast<int>(std::floor(std::clamp(std::min({a.v,b.v,c.v}), 0.0f, 1.0f) * size));
-            int y1 = static_cast<int>(std::ceil(std::clamp(std::max({a.v,b.v,c.v}), 0.0f, 1.0f) * size));
-            for (int y = y0; y < std::min(y1, static_cast<int>(size)); ++y) for (int x = x0; x < std::min(x1, static_cast<int>(size)); ++x) {
+            const float u0 = std::min({a.u,b.u,c.u}), u1 = std::max({a.u,b.u,c.u});
+            const float v0 = std::min({a.v,b.v,c.v}), v1 = std::max({a.v,b.v,c.v});
+            if (std::max({std::abs(u0), std::abs(u1), std::abs(v0), std::abs(v1)}) * size >= 0x1p23f) return {};
+            const int x0 = static_cast<int>(std::floor(u0 * size)), x1 = static_cast<int>(std::ceil(u1 * size));
+            const int y0 = static_cast<int>(std::floor(v0 * size)), y1 = static_cast<int>(std::ceil(v1 * size));
+            const auto samples = static_cast<std::uint64_t>(x1-x0) * (y1-y0);
+            if (samples > remaining) return {};
+            remaining -= samples;
+            const auto wrap = [extent](int i) {
+                if (i >= 0 && i < extent) return i;
+                const auto r = i % extent;
+                return r < 0 ? r + extent : r;
+            };
+            for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
                 const float u = (x + 0.5f) / size, v = (y + 0.5f) / size;
                 const float w0 = edge(b.u,b.v,c.u,c.v,u,v) / area;
                 const float w1 = edge(c.u,c.v,a.u,a.v,u,v) / area;
@@ -50,7 +63,7 @@ namespace PNS::Rendering {
                 // Fade to zero at the sides and back; no hard seam at the midline.
                 const float front = std::clamp(py * region.frontSign / (height * 0.025f), 0.0f, 1.0f);
                 const auto value = static_cast<std::uint8_t>(std::lround(t * front * 255));
-                auto& pixel = pixels[y*size+x]; pixel = std::max(pixel, value);
+                auto& pixel = pixels[wrap(y)*size+wrap(x)]; pixel = std::max(pixel, value);
             }
         }
         if (std::none_of(pixels.begin(), pixels.end(), [](auto p) { return p != 0; })) return {};

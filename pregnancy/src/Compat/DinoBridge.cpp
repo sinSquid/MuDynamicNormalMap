@@ -38,7 +38,8 @@ extern "C" __declspec(dllexport) bool PNS_DinoComposeV1(std::uint32_t id, RE::BS
         if (!actor || !actor->Is3DLoaded()) return false;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture = input;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view = inputView;
-        PNS::ComposeMuBody(actor, {&geometry, 1}, texture, view, sourcePath ? sourcePath : "", true);
+        auto mask = PNS::PrepareBodyMask(actor, {&geometry, 1});
+        PNS::ComposeMuBody(actor, mask, texture, view, sourcePath ? sourcePath : "", true);
         if (view.Get() == inputView) return false;
         *output = texture.Detach();
         *outputView = view.Detach();

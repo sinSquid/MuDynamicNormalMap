@@ -1,5 +1,6 @@
 #include "ObjectNormalMapUpdater.h"
 #include "TextureRowSlices.h"
+#include "TextureInputRetries.h"
 #include "NormalMath.h"
 #include "CPURasterTiles.h"
 #include "GPURasterBudget.h"
@@ -58,7 +59,7 @@ namespace Mus {
             const auto tuning = Config::GetSingleton().GetRuntimeTuning();
             if (!tuning->DiskCache || tuning->ClearDiskCache) return {};
             const auto versions = assetVersions.load();
-            return "|assets1|" + versions->Version(inputs.srcTexturePath) + "|" +
+            return "|assets2|" + versions->Version(inputs.srcTexturePath) + "|" +
                 versions->Version(inputs.detailTexturePath) + "|" +
                 versions->Version(inputs.overlayTexturePath) + "|" + versions->Version(inputs.maskTexturePath);
         }
@@ -212,18 +213,19 @@ namespace Mus {
 	{
         if (Config::GetSingleton().GetGPUEnable())
         {
-            for (std::uint8_t i = 0; i <= isSecondGPUEnabled; i++)
+            // Only publish after all required devices have initialized.
+            GPUResources next;
+            const bool secondary = isSecondGPUEnabled.load();
+            for (std::uint8_t i = 0; i < (secondary ? 2 : 1); i++)
             {
-                isValidGPU[i] = false;
-
-                if (isSecondGPUEnabled != 0 && i == 0 && !Config::GetSingleton().GetProcessingInLoadingWithMainGPU())
+                if (secondary && i == 0 && !Config::GetSingleton().GetProcessingInLoadingWithMainGPU())
                     continue;
 
                 const auto device = GetDevice(i);
-                if (!device)
+                if (!device || !GetContext(i))
                 {
                     logger::error("{} : Invalid device", __func__);
-                    continue;
+                    return false;
                 }
                 HRESULT hr;
                 {
@@ -241,34 +243,35 @@ namespace Mus {
                     samplerDesc.BorderColor[3] = 0.0f;
                     samplerDesc.MinLOD = 0;
                     samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
-                    hr = device->CreateSamplerState(&samplerDesc, samplerState[i].ReleaseAndGetAddressOf());
+                    hr = device->CreateSamplerState(&samplerDesc, next.samplerState[i].ReleaseAndGetAddressOf());
                     if (FAILED(hr))
                     {
                         logger::error("{} : Failed to create samplerState ({})", __func__, hr);
-                        continue;
+                        return false;
                     }
                 }
 
-                if (!CreateConstBuffer(device, sizeof(UpdateNormalMapBufferData), updateNormalMapBuffer[i]))
-                    continue;
-                if (!CreateConstBuffer(device, sizeof(MergeTextureBufferData), mergeTextureBuffer[i]))
-                    continue;
-                if (!CreateConstBuffer(device, sizeof(GenerateMipsBufferData), generateMipsBuffer[i]))
-                    continue;
+                if (!CreateConstBuffer(device, sizeof(UpdateNormalMapBufferData), next.updateNormalMapBuffer[i]))
+                    return false;
+                if (!CreateConstBuffer(device, sizeof(MergeTextureBufferData), next.mergeTextureBuffer[i]))
+                    return false;
+                if (!CreateConstBuffer(device, sizeof(GenerateMipsBufferData), next.generateMipsBuffer[i]))
+                    return false;
 
                 Shader::ShaderManager::GetSingleton().ResetShader();
-                if (updateNormalMapShader[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, UpdateNormalMapShaderName.data(), &rasterShaderInfo[i]); !updateNormalMapShader[i])
-                    continue;
-                if (mergeTexture[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, MergeTextureShaderName.data()); !mergeTexture[i])
-                    continue;
-                if (bleedTexture[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, BleedTextureShaderName.data()); !bleedTexture[i])
-                    continue;
-                if (generateMips[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, GenerateMipsShaderName.data()); !generateMips[i])
-                    continue;
+                if (next.updateNormalMapShader[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, UpdateNormalMapShaderName.data(), &next.rasterShaderInfo[i]); !next.updateNormalMapShader[i])
+                    return false;
+                if (next.mergeTexture[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, MergeTextureShaderName.data()); !next.mergeTexture[i])
+                    return false;
+                if (next.bleedTexture[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, BleedTextureShaderName.data()); !next.bleedTexture[i])
+                    return false;
+                if (next.generateMips[i] = Shader::ShaderManager::GetSingleton().GetComputeShader(device, GenerateMipsShaderName.data()); !next.generateMips[i])
+                    return false;
 
 				logger::info("Initialized for {}", i == 0 ? "Main GPU" : "Second GPU");
-				isValidGPU[i] = true;
+				next.isValidGPU[i] = true;
             }
+            gpu = std::move(next);
 		}
 		return true;
 	}
@@ -349,6 +352,7 @@ namespace Mus {
             result.hash = geometry.hash;
             result.mergePriority = geometry.mergePriority;
             result.existResource = true;
+            result.auxiliaryKey = TextureInputRetries::AuxiliaryKey(settings);
             result.diskCache = diskCache;
             results.push_back(std::move(result));
             auto data = std::make_shared<TextureResourceData>();
@@ -459,7 +463,7 @@ namespace Mus {
 			return nullptr;
 		}
 		GeometryResourceDataPtr newGeometryResourceData = std::make_shared<GeometryResourceData>();
-        if (rasterShaderInfo[isSecondGPUEnabled].usesVertexPositions) {
+        if (gpu.rasterShaderInfo[isSecondGPUEnabled].usesVertexPositions) {
             Microsoft::WRL::ComPtr<ID3D11Buffer> positions;
             if (!CreateStructuredBuffer(device, a_data->vertices.data(), UINT(sizeof(DirectX::XMFLOAT3) * a_data->vertices.size()),
                 sizeof(DirectX::XMFLOAT3), positions, newGeometryResourceData->positionSRV)) return nullptr;
@@ -489,7 +493,7 @@ namespace Mus {
 										+ std::to_string(geoHash) + PersistentInputVersions(updateSet));
 	}
 
-	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet)
+	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete)
     {
         RefGuard rg(this);
 
@@ -546,7 +550,7 @@ namespace Mus {
                         dstDesc = srcStagingDesc;
                         dstDesc.Width = Config::GetSingleton().GetTextureWidth();
                         dstDesc.Height = Config::GetSingleton().GetTextureHeight();
-                    }
+                    } else incomplete.insert(update.second.textureName);
                 }
             }
             if (!update.second.detailTexturePath.empty())
@@ -558,7 +562,7 @@ namespace Mus {
                     dstDesc = detailStagingDesc;
                     dstDesc.Width = std::max(dstDesc.Width, Config::GetSingleton().GetTextureWidth());
                     dstDesc.Height = std::max(dstDesc.Height, Config::GetSingleton().GetTextureHeight());
-                }
+                } else incomplete.insert(update.second.textureName);
             }
             if (!Config::GetSingleton().GetIgnoreMissingNormalMap() && !newResourceData->srcTexture2D && !newResourceData->detailTexture2D)
             {
@@ -569,13 +573,15 @@ namespace Mus {
             if (!update.second.overlayTexturePath.empty())
             {
                 logger::info("{}::{:x}::{} : {} overlay texture loading...)", _func_, a_actorID, update.second.geometryName, update.second.overlayTexturePath);
-                LoadTextureCPU(device, context, update.second.overlayTexturePath, overlayStagingDesc, newResourceData->overlayTexture2D);
+                if (!LoadTextureCPU(device, context, update.second.overlayTexturePath, overlayStagingDesc, newResourceData->overlayTexture2D))
+                    incomplete.insert(update.second.textureName);
             }
 
             if (!update.second.maskTexturePath.empty())
             {
                 logger::info("{}::{:x}::{} : {} mask texture loading...)", _func_, a_actorID, update.second.geometryName, update.second.maskTexturePath);
-                LoadTextureCPU(device, context, update.second.maskTexturePath, maskStagingDesc, newResourceData->maskTexture2D);
+                if (!LoadTextureCPU(device, context, update.second.maskTexturePath, maskStagingDesc, newResourceData->maskTexture2D))
+                    incomplete.insert(update.second.textureName);
             }
 
             dstDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -632,21 +638,25 @@ namespace Mus {
             if (newResourceData->srcTexture2D && !srcmg.IsValid())
             {
                 logger::error("{}::{:x}::{} : Failed to map src texture ({})", _func_, a_actorID, update.second.geometryName, srcmg.GetHR());
+                incomplete.insert(update.second.textureName);
 			}
             Shader::MapGuard detailmg(context, newResourceData->detailTexture2D.Get(), 0, D3D11_MAP_READ);
             if (newResourceData->detailTexture2D && !detailmg.IsValid())
             {
                 logger::error("{}::{:x}::{} : Failed to map detail texture ({})", _func_, a_actorID, update.second.geometryName, detailmg.GetHR());
+                incomplete.insert(update.second.textureName);
             }
             Shader::MapGuard overlaymg(context, newResourceData->overlayTexture2D.Get(), 0, D3D11_MAP_READ);
             if (newResourceData->overlayTexture2D && !overlaymg.IsValid())
             {
                 logger::error("{}::{:x}::{} : Failed to map overlay texture ({})", _func_, a_actorID, update.second.geometryName, overlaymg.GetHR());
+                incomplete.insert(update.second.textureName);
             }
             Shader::MapGuard maskmg(context, newResourceData->maskTexture2D.Get(), 0, D3D11_MAP_READ);
             if (newResourceData->maskTexture2D && !maskmg.IsValid())
             {
                 logger::error("{}::{:x}::{} : Failed to map mask texture ({})", _func_, a_actorID, update.second.geometryName, maskmg.GetHR());
+                incomplete.insert(update.second.textureName);
             }
 
             std::uint8_t* dstData = dstmg.Get<std::uint8_t>();
@@ -894,15 +904,15 @@ namespace Mus {
             results.push_back(newNormalMapResult);
             resourceDatas.push_back(newResourceData);
         }
-		PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, false);
+        PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, false, a_updateSet, incomplete);
 		return results;
 	}
 
-	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet)
+	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete)
 	{
 		const std::string_view _func_ = __func__;
 		UpdateResult results;
-        if (!isValidGPU[isSecondGPUEnabled])
+        if (!gpu.isValidGPU[isSecondGPUEnabled])
             return results;
 
         RefGuard rg(this);
@@ -932,7 +942,7 @@ namespace Mus {
         const auto compression = SelectTextureCompression(tuning->TextureCompress, tuning->TextureCompressQuality,
             sl.IsSecondGPU(), isImmediately.load());
         const auto generationSignature = BatchGenerationSignature(tuning, true, compression);
-        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &rasterShaderInfo[isSecondGPUEnabled]);
+        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &gpu.rasterShaderInfo[isSecondGPUEnabled]);
 
         // Cached normal maps need no geometry uploads. CPU processing above remains
         // unchanged because it supplies the geometry hashes used by cache lookup.
@@ -976,7 +986,7 @@ namespace Mus {
                         dstDesc = srcDesc;
                         dstDesc.Width = Config::GetSingleton().GetTextureWidth();
                         dstDesc.Height = Config::GetSingleton().GetTextureHeight();
-                    }
+                    } else incomplete.insert(update.second.textureName);
                 }
             }
             if (!update.second.detailTexturePath.empty())
@@ -987,7 +997,7 @@ namespace Mus {
                     dstDesc = detailDesc;
                     dstDesc.Width = std::max(dstDesc.Width, Config::GetSingleton().GetTextureWidth());
                     dstDesc.Height = std::max(dstDesc.Height, Config::GetSingleton().GetTextureHeight());
-                }
+                } else incomplete.insert(update.second.textureName);
             }
             if (!Config::GetSingleton().GetIgnoreMissingNormalMap() && !newResourceData->srcShaderResourceView && !newResourceData->detailShaderResourceView)
             {
@@ -998,13 +1008,15 @@ namespace Mus {
             if (!update.second.overlayTexturePath.empty())
             {
                 logger::info("{}::{:x}::{} : {} overlay texture loading...)", _func_, a_actorID, update.second.geometryName, update.second.overlayTexturePath);
-                LoadTexture(device, context, update.second.overlayTexturePath, overlayDesc, newResourceData->overlayTexture2D, newResourceData->overlayShaderResourceView);
+                if (!LoadTexture(device, context, update.second.overlayTexturePath, overlayDesc, newResourceData->overlayTexture2D, newResourceData->overlayShaderResourceView))
+                    incomplete.insert(update.second.textureName);
             }
 
             if (!update.second.maskTexturePath.empty())
             {
                 logger::info("{}::{:x}::{} : {} mask texture loading...)", _func_, a_actorID, update.second.geometryName, update.second.maskTexturePath);
-                LoadTexture(device, context, update.second.maskTexturePath, maskDesc, newResourceData->maskTexture2D, newResourceData->maskShaderResourceView);
+                if (!LoadTexture(device, context, update.second.maskTexturePath, maskDesc, newResourceData->maskTexture2D, newResourceData->maskShaderResourceView))
+                    incomplete.insert(update.second.textureName);
             }
 
             dstDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1141,18 +1153,18 @@ namespace Mus {
                     Shader::ShaderLockGuard slg(sl);
                     ShaderBackupGuard sbg(context, sb);
                     {
-                        Shader::MapGuard mg(context, updateNormalMapBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                        Shader::MapGuard mg(context, gpu.updateNormalMapBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                         if (!mg.IsValid()) {
                             logger::error("{}::{:x}::{} : Failed to map buffer ({})", _func_, a_actorID, update.second.geometryName, mg.GetHR());
                             return false;
                         }
                         *mg.Get<UpdateNormalMapBufferData>() = parameters;
                     }
-                    context->CSSetShader(updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
-                    context->CSSetConstantBuffers(0, 1, updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
+                    context->CSSetShader(gpu.updateNormalMapShader[isSecondGPUEnabled].Get(), nullptr, 0);
+                    context->CSSetConstantBuffers(0, 1, gpu.updateNormalMapBuffer[isSecondGPUEnabled].GetAddressOf());
                     context->CSSetShaderResources(0, static_cast<UINT>(std::size(inputs)), inputs);
                     context->CSSetUnorderedAccessViews(0, static_cast<UINT>(std::size(outputs)), outputs, nullptr);
-                    context->CSSetSamplers(0, 1, samplerState[isSecondGPUEnabled].GetAddressOf());
+                    context->CSSetSamplers(0, 1, gpu.samplerState[isSecondGPUEnabled].GetAddressOf());
                     const auto triangleCount = (chunk.indicesEnd - chunk.indicesStart) / 3;
                     context->Dispatch((triangleCount + 63) / 64, chunk.parallelRaster ? 64 : 1, 1);
                 }
@@ -1169,11 +1181,16 @@ namespace Mus {
                 } else {
                     std::atomic_bool batchSucceeded{true};
                     FutureBatch gpuTasks;
-                    for (const auto& chunk : chunks)
-                        gpuTasks.Submit(*gpuTask, [&, chunk, phase, phaseLabel] {
-                            if (!dispatchChunk(chunk, phase, phaseLabel))
+                    ForEachRasterBatch(chunks, (totalTris + subSize - 1) / subSize, [&](auto batch) {
+                        gpuTasks.Submit(*gpuTask, [&, batch, phase, phaseLabel] {
+                            for (const auto& chunk : batch) {
+                                if (batchSucceeded.load(std::memory_order_relaxed) && dispatchChunk(chunk, phase, phaseLabel))
+                                    continue;
                                 batchSucceeded.store(false, std::memory_order_relaxed);
+                                break;
+                            }
                         });
+                    });
                     gpuTasks.Join();
                     if (!batchSucceeded.load(std::memory_order_relaxed)) return {};
                 }
@@ -1199,7 +1216,7 @@ namespace Mus {
         // No output aliases the scratch map; the context retains queued uses.
         pixelOwnerUAV.Reset();
         pixelOwnerTexture.Reset();
-		PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, true);
+        PostProcessing(device, context, resourceDatas, results, mergedTextureGeometries, compression, true, a_updateSet, incomplete);
 		return results;
 	}
 
@@ -1526,19 +1543,24 @@ namespace Mus {
 	}
 
     void ObjectNormalMapUpdater::PostProcessing(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas,
-        UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration)
+        UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration,
+        const UpdateSet& requested, std::unordered_set<std::string>& incomplete)
     {
         std::unordered_set<RE::BSGeometry*> failedCopyResources;
         std::unordered_set<const TextureResource*> compressionFallbacks;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingScratch;
         const auto rejectTexture = [&](const NormalMapResult& failed) {
+            incomplete.insert(failed.textureName);
             for (const auto& candidate : results)
-                if (candidate.texture == failed.texture)
+                if (candidate.texture == failed.texture ||
+                    (!candidate.existResource && candidate.textureName == failed.textureName))
                     failedCopyResources.insert(candidate.geometry);
         };
 
         // Tiny batches cost less to scan directly than to populate hash tables.
         const auto newCount = std::ranges::count_if(results, [](const auto& result) { return !result.existResource; });
+        TextureInputRetries::RejectPartialGroups(requested, results, static_cast<std::size_t>(newCount),
+            incomplete, failedCopyResources);
         const bool largeBatch = newCount >= 48;
         bool indexGroups = false;
         if (newCount > 1) {
@@ -1627,7 +1649,8 @@ namespace Mus {
             std::ranges::sort(aliases, std::less<>{}, imageOf);
         }
         const auto publishResource = [&](const NormalMapResult& result) {
-            if (compressionFallbacks.contains(result.texture.get())) return;
+            // A missing input on any member invalidates the merged image.
+            if (incomplete.contains(result.textureName) || compressionFallbacks.contains(result.texture.get())) return;
             auto& hashes = result.texture->componentHashes;
             hashes.clear();
             if (indexGroups) {
@@ -1760,8 +1783,15 @@ namespace Mus {
 
 		Shader::ShaderLocker sl(context);
 
-		D3D11_TEXTURE2D_DESC desc;
-		dstTex->GetDesc(&desc);
+		if (!dstTex || !srcTex) return false;
+        D3D11_TEXTURE2D_DESC desc{}, source{};
+        dstTex->GetDesc(&desc);
+        srcTex->GetDesc(&source);
+        if (desc.Width != source.Width || desc.Height != source.Height ||
+            desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || source.Format != desc.Format) {
+            logger::error("Cannot merge incompatible CPU textures for {}", srcResourceData->textureName);
+            return false;
+        }
 
 		Shader::MapGuard dstmg(context, dstTex, 0, D3D11_MAP_READ_WRITE);
         if (!dstmg.IsValid())
@@ -1851,7 +1881,7 @@ namespace Mus {
                 Shader::ShaderLockGuard slg(sl);
                 ShaderBackupGuard sbg(context, sb);
                 {
-                    Shader::MapGuard mg(context, mergeTextureBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                    Shader::MapGuard mg(context, gpu.mergeTextureBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                     if (!mg.IsValid())
                     {
                         logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -1859,8 +1889,8 @@ namespace Mus {
                     }
                     *mg.Get<MergeTextureBufferData>() = cbData;
                 }
-                context->CSSetShader(mergeTexture[isSecondGPUEnabled].Get(), nullptr, 0);
-                context->CSSetConstantBuffers(0, 1, mergeTextureBuffer[isSecondGPUEnabled].GetAddressOf());
+                context->CSSetShader(gpu.mergeTexture[isSecondGPUEnabled].Get(), nullptr, 0);
+                context->CSSetConstantBuffers(0, 1, gpu.mergeTextureBuffer[isSecondGPUEnabled].GetAddressOf());
                 context->CSSetShaderResources(0, 1, &srcSRV);
                 context->CSSetUnorderedAccessViews(0, 1, &dstUAV, nullptr);
                 context->Dispatch(dispatch.x, dispatch.y, 1);
@@ -1892,7 +1922,7 @@ namespace Mus {
                         Shader::ShaderLockGuard slg(sl);
                         ShaderBackupGuard sbg(context, sb);
                         {
-                            Shader::MapGuard mg(context, mergeTextureBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                            Shader::MapGuard mg(context, gpu.mergeTextureBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                             if (!mg.IsValid())
                             {
                                 logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -1901,8 +1931,8 @@ namespace Mus {
                             }
                             *mg.Get<MergeTextureBufferData>() = cbData_;
                         }
-                        context->CSSetShader(mergeTexture[isSecondGPUEnabled].Get(), nullptr, 0);
-                        context->CSSetConstantBuffers(0, 1, mergeTextureBuffer[isSecondGPUEnabled].GetAddressOf());
+                        context->CSSetShader(gpu.mergeTexture[isSecondGPUEnabled].Get(), nullptr, 0);
+                        context->CSSetConstantBuffers(0, 1, gpu.mergeTextureBuffer[isSecondGPUEnabled].GetAddressOf());
                         context->CSSetShaderResources(0, 1, &srcSRV);
                         context->CSSetUnorderedAccessViews(0, 1, &dstUAV, nullptr);
                         context->Dispatch(dispatch.x, dispatch.y, 1);
@@ -2021,24 +2051,12 @@ namespace Mus {
                     tbb::auto_partitioner()
 				);
             });
-			std::vector<ColorMap> resultsColorMap;
-            for (auto& process : colorMapProcesses)
-			{
-                resultsColorMap.append_range(process.data);
-			}
-
-			tp->Execute([&] {
-                tbb::parallel_for(
-                    tbb::blocked_range<std::size_t>(0, resultsColorMap.size()),
-                    [&](const tbb::blocked_range<std::size_t>& r) {
-                        const std::int32_t ti = tbb::this_task_arena::current_thread_index();
-                        for (std::size_t i = r.begin(); i != r.end(); ++i)
-                        {
-                            *resultsColorMap[i].src = resultsColorMap[i].resultsColor.GetReverse();
-                        }
-                    },
-                    tbb::auto_partitioner()
-				);
+            // The first parallel_for has joined. Each recorded pixel has a single writer.
+            tp->Execute([&] {
+                tbb::parallel_for(std::size_t{0}, colorMapProcesses.size(), [&](std::size_t index) {
+                    for (auto& item : colorMapProcesses[index].data)
+                        *item.src = item.resultsColor.GetReverse();
+                });
             });
 		}
 
@@ -2232,7 +2250,7 @@ namespace Mus {
                             Shader::ShaderLockGuard slg(sl);
                             ShaderBackupGuard sbg(context, sb);
                             {
-                                Shader::MapGuard mg(context, generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                                Shader::MapGuard mg(context, gpu.generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                                 if (!mg.IsValid())
                                 {
                                     logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -2240,8 +2258,8 @@ namespace Mus {
                                 }
                                 *mg.Get<GenerateMipsBufferData>() = cbData;
                             }
-                            context->CSSetShader(bleedTexture[isSecondGPUEnabled].Get(), nullptr, 0);
-                            context->CSSetConstantBuffers(0, 1, generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
+                            context->CSSetShader(gpu.bleedTexture[isSecondGPUEnabled].Get(), nullptr, 0);
+                            context->CSSetConstantBuffers(0, 1, gpu.generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
                             context->CSSetShaderResources(0, 1, srcSRV.GetAddressOf());
                             context->CSSetUnorderedAccessViews(0, 1, dstUAV.GetAddressOf(), nullptr);
                             context->Dispatch(dispatch.x, dispatch.y, 1);
@@ -2276,7 +2294,7 @@ namespace Mus {
                                     Shader::ShaderLockGuard slg(sl);
                                     ShaderBackupGuard sbg(context, sb);
                                     {
-                                        Shader::MapGuard mg(context, generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                                        Shader::MapGuard mg(context, gpu.generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                                         if (!mg.IsValid())
                                         {
                                             logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -2285,8 +2303,8 @@ namespace Mus {
                                         }
                                         *mg.Get<GenerateMipsBufferData>() = cbData_;
                                     }
-                                    context->CSSetShader(bleedTexture[isSecondGPUEnabled].Get(), nullptr, 0);
-                                    context->CSSetConstantBuffers(0, 1, generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
+                                    context->CSSetShader(gpu.bleedTexture[isSecondGPUEnabled].Get(), nullptr, 0);
+                                    context->CSSetConstantBuffers(0, 1, gpu.generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
                                     context->CSSetShaderResources(0, 1, srcSRV.GetAddressOf());
                                     context->CSSetUnorderedAccessViews(0, 1, dstUAV.GetAddressOf(), nullptr);
                                     context->Dispatch(dispatch.x, dispatch.y, 1);
@@ -2350,7 +2368,7 @@ namespace Mus {
                         Shader::ShaderLockGuard slg(sl);
                         ShaderBackupGuard sbg(context, sb);
                         {
-                            Shader::MapGuard mg(context, generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                            Shader::MapGuard mg(context, gpu.generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                             if (!mg.IsValid())
                             {
                                 logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -2358,8 +2376,8 @@ namespace Mus {
                             }
                             *mg.Get<GenerateMipsBufferData>() = cbData;
                         }
-                        context->CSSetShader(generateMips[isSecondGPUEnabled].Get(), nullptr, 0);
-                        context->CSSetConstantBuffers(0, 1, generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
+                        context->CSSetShader(gpu.generateMips[isSecondGPUEnabled].Get(), nullptr, 0);
+                        context->CSSetConstantBuffers(0, 1, gpu.generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
                         context->CSSetShaderResources(0, 1, srcSRV.GetAddressOf());
                         context->CSSetUnorderedAccessViews(0, 1, dstUAV.GetAddressOf(), nullptr);
                         context->Dispatch(dispatch.x, dispatch.y, 1);
@@ -2394,7 +2412,7 @@ namespace Mus {
                                 Shader::ShaderLockGuard slg(sl);
                                 ShaderBackupGuard sbg(context, sb);
                                 {
-                                    Shader::MapGuard mg(context, generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
+                                    Shader::MapGuard mg(context, gpu.generateMipsBuffer[isSecondGPUEnabled].Get(), 0, D3D11_MAP_WRITE_DISCARD, false);
                                     if (!mg.IsValid())
                                     {
                                         logger::error("{}::{} : Failed to map buffer ({})", _func_, resourceData->textureName, mg.GetHR());
@@ -2403,8 +2421,8 @@ namespace Mus {
                                     }
                                     *mg.Get<GenerateMipsBufferData>() = cbData_;
                                 }
-                                context->CSSetShader(generateMips[isSecondGPUEnabled].Get(), nullptr, 0);
-                                context->CSSetConstantBuffers(0, 1, generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
+                                context->CSSetShader(gpu.generateMips[isSecondGPUEnabled].Get(), nullptr, 0);
+                                context->CSSetConstantBuffers(0, 1, gpu.generateMipsBuffer[isSecondGPUEnabled].GetAddressOf());
                                 context->CSSetShaderResources(0, 1, srcSRV.GetAddressOf());
                                 context->CSSetUnorderedAccessViews(0, 1, dstUAV.GetAddressOf(), nullptr);
                                 context->Dispatch(dispatch.x, dispatch.y, 1);

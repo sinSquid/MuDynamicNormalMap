@@ -5,6 +5,8 @@
 #include "Lifecycle.h"
 #include "RestoreQueue.h"
 #include "SettingsCatalog.h"
+#include "RuntimeSettingsFiles.h"
+#include "SourceAssetVersion.h"
 
 namespace Mus {
     namespace {
@@ -72,6 +74,9 @@ namespace Mus {
         sceneRefresh.Clear();
         sceneRefreshTracking.store(false);
         sceneRefreshCursor = 0;
+        actorRestores.clear();
+        restoreCursor = 0;
+        inputRetries.clear();
         updateSlotQueue.clear();
         pendingBufferGroups.clear();
         priorityQueuedActor.reset();
@@ -99,6 +104,15 @@ namespace Mus {
             entry->slots |= queued->second;
             updateSlotQueue.erase(queued);
         }
+        return true;
+    }
+
+    bool TaskManager::HoldLayerRestore(RE::Actor* actor, std::function<void()> resume) {
+        if (!DeferSceneRefresh(actor)) return false;
+        std::lock_guard lock(updateSlotQueueLock);
+        const auto it = sceneRefresh.actors.find(actor->formID);
+        if (it == sceneRefresh.actors.end() || !it->second.held) return false;
+        it->second.restoreLayer = std::move(resume);
         return true;
     }
 
@@ -149,19 +163,26 @@ namespace Mus {
                 if (resumed >= 2 || !entry.resumeAt || SceneRefreshQueue::Clock::now() < *entry.resumeAt) continue;
                 needsScan = entry.needsScan;
             }
+            std::function<void()> restoreLayer;
             bSlotbit slots = 0;
-            if (needsScan && Config::GetSingleton().GetRealtimeDetect()) {
-                if (scanned || !IsActorInRange(actor)) continue;
-                const auto changed = detector.ScanAfterScene(actor);
-                if (!changed) continue;
-                scanned = true;
-                if (*changed) slots = kAll;
+            if (needsScan && !actorRestores.contains(id) && Config::GetSingleton().GetRealtimeDetect()) {
+                if (!IsActorInRange(actor)) {
+                    // A full refresh will be queued when the actor returns to range.
+                    slots = kAll;
+                } else {
+                    if (scanned) continue;
+                    const auto changed = detector.ScanAfterScene(actor);
+                    if (!changed) continue;
+                    scanned = true;
+                    if (*changed) slots = kAll;
+                }
             }
             {
                 std::lock_guard lock(updateSlotQueueLock);
                 const auto found = sceneRefresh.actors.find(id);
                 if (found == sceneRefresh.actors.end()) continue;
                 slots |= found->second.slots;
+                restoreLayer = std::move(found->second.restoreLayer);
                 sceneRefresh.actors.erase(found);
                 sceneRefreshTracking.store(!sceneRefresh.actors.empty());
                 if (slots) {
@@ -173,6 +194,8 @@ namespace Mus {
                 }
             }
             if (slots) geometryRetry.Forget(id);
+            // Recheck the session and actor under the normal frame callback budget.
+            if (restoreLayer) RegisterDelayTask(std::move(restoreLayer));
             ++resumed;
         }
     }
@@ -187,7 +210,7 @@ namespace Mus {
             completion(false, error);
             return;
         }
-        pendingMenuApply = MenuApplyRequest{std::move(normalized), std::move(completion), std::chrono::steady_clock::now()};
+        pendingMenuApply = MenuApplyRequest{std::move(normalized), false, std::move(completion), std::chrono::steady_clock::now()};
         ActorVertexHasher::GetSingleton().PauseForMenuApply(true);
     }
 
@@ -221,15 +244,64 @@ namespace Mus {
             std::sort(actors.begin(), actors.end());
             actors.erase(std::unique(actors.begin(), actors.end()), actors.end());
         }
-        { std::lock_guard lock(updateSlotQueueLock); updateSlotQueue.clear(); pendingBufferGroups.clear(); }
+        std::map<RE::FormID, RestoreRequest> pending;
+        for (auto id : actors) pending.insert_or_assign(id, RestoreRequest{});
+        {
+            std::lock_guard lock(updateSlotQueueLock);
+            // Preserve requests that arrived before the actor registry was captured.
+            for (const auto& [id, _] : updateSlotQueue) pending.try_emplace(id);
+            updateSlotQueue.clear();
+            pendingBufferGroups.clear();
+        }
+        pending.merge(actorRestores);
+        actorRestores.swap(pending);
         ActorVertexHasher::GetSingleton().ResetRegistrations();
         geometryRetry.Clear();
-        for (const auto id : actors) {
-            auto actor = GetFormByID<RE::Actor*>(id);
-            if (IsInvalidActor(actor)) continue;
-            // Restore first so disabled actors and excluded body parts do not retain old maps.
-            RemoveNormalMap(actor);
-            QUpdateNormalMap(actor, BipedObjectSlot::kAll);
+        inputRetries.clear();
+    }
+
+    void TaskManager::RunActorRestores() {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto session = PNS::SessionGeneration();
+        const auto limit = std::min<std::size_t>(32, actorRestores.size());
+        unsigned processed = 0;
+        for (std::size_t i = 0; i < limit && !actorRestores.empty() && processed < 2; ++i) {
+            if (i && Clock::now() - start >= std::chrono::milliseconds(2)) break;
+            auto it = actorRestores.upper_bound(restoreCursor);
+            if (it == actorRestores.end()) it = actorRestores.begin();
+            const auto id = restoreCursor = it->first;
+            if (it->second.due > start || GetIsUpdating(id)) continue;
+            auto* actor = GetFormByID<RE::Actor*>(id);
+            if (IsInvalidActor(actor)) {
+                actorRestores.erase(it);
+                continue;
+            }
+            if (DeferSceneRefresh(actor)) continue;
+            ++processed;
+            bool restored = false;
+            try {
+                const bool debugReady = Config::GetSingleton().GetDebugTexture() || PNS::RestoreDisabledDebugLayers(id);
+                restored = debugReady && RemoveNormalMap(actor);
+            }
+            catch (const std::exception& error) {
+                logger::warn("Normal map restore for {:x} failed: {}", id, error.what());
+            }
+            // Engine loads can reenter and change the session.
+            if (session != PNS::SessionGeneration() || IsSaveLoading.load()) return;
+            it = actorRestores.find(id);
+            if (it == actorRestores.end()) continue;
+            if (!restored) {
+                if (++it->second.failures < 3) {
+                    it->second.due = Clock::now() + std::chrono::milliseconds(500);
+                    continue;
+                }
+                logger::error("Could not restore original normals for {:x} after 3 attempts", id);
+                RE::SendHUDMessage::ShowHUDMessage("MDNM : Normal map restore failed. Check log.");
+            }
+            actorRestores.erase(it);
+            if (auto* live = GetFormByID<RE::Actor*>(id); !IsInvalidActor(live))
+                QUpdateNormalMap(live, BipedObjectSlot::kAll);
         }
     }
 
@@ -260,7 +332,8 @@ namespace Mus {
 
     void TaskManager::ExecuteMenuApply() {
         menuApplyScheduled = false;
-        if (!pendingMenuApply || stoppingComputations.load()) return;
+        // An SKSE task may run after loading began, before the next frame callback.
+        if (!pendingMenuApply || stoppingComputations.load() || IsInLoading.load() || IsSaveLoading.load()) return;
         if (std::chrono::steady_clock::now() - pendingMenuApply->queuedAt > std::chrono::seconds(30)) {
             FinishMenuApply(false, "主线程调度已超时，配置未应用，请重试。");
             return;
@@ -270,11 +343,17 @@ namespace Mus {
             updater.GetCount() > 0 || updater.HasPendingCleanup() ||
             NormalMapStore::GetSingleton().HasPendingDiskWrites()) return;
 
+        // A regenerate-only apply must see the normal GPU selection, even if
+        // this is the first frame after the temporary loading override.
+        if (!RestoreLoadingDevice()) return;
         const auto before = Config::GetSingleton().GetRuntimeTuning();
-        auto desired = *before;
-        for (const auto& setting : GetMenuSettingsCatalog())
-            setting.assign(desired, setting.read(pendingMenuApply->tuning));
-        bool reconfigure = false, regenerate = false;
+        const bool reload = pendingMenuApply->reloadFiles;
+        auto desired = reload ? pendingMenuApply->tuning : *before;
+        if (!reload) {
+            for (const auto& setting : GetMenuSettingsCatalog())
+                setting.assign(desired, setting.read(pendingMenuApply->tuning));
+        }
+        bool reconfigure = reload, regenerate = reload;
         std::size_t appliedCount = 0, restartCount = 0;
         for (const auto& setting : GetSettingsCatalog()) {
             if (setting.read(*before) == setting.read(desired)) continue;
@@ -306,6 +385,10 @@ namespace Mus {
                 if (regenerate && !updater.Init()) {
                     throw std::runtime_error("无法重新建立法线生成资源");
                 }
+                if (reload) {
+                    NormalMapStore::GetSingleton().Init();
+                    RefreshSourceAssetVersions();
+                }
                 if (regenerate) RefreshRegisteredActors(
                     (!before->PlayerEnable && desired.PlayerEnable) || (!before->NPCEnable && desired.NPCEnable) ||
                     (!before->MaleEnable && desired.MaleEnable) || (!before->FemaleEnable && desired.FemaleEnable));
@@ -318,6 +401,7 @@ namespace Mus {
                 NormalMapStore::GetSingleton().CheckDiskCacheCapacity();
             auto status = "已应用 " + std::to_string(appliedCount) + " 项设置；此操作未写入 INI。";
             if (restartCount) status += "另有 " + std::to_string(restartCount) + " 项需保存到 INI 后重启游戏。";
+            if (regenerate) status += " 已将 " + std::to_string(actorRestores.size()) + " 个角色加入分帧恢复队列。";
             FinishMenuApply(true, status);
         } catch (const std::exception& e) {
             std::string ignored;
@@ -333,7 +417,7 @@ namespace Mus {
                 if (reconfigure || regenerate) {
                     static_cast<MultipleConfig*>(&Config::GetSingleton())->LoadConditionFile();
                 }
-                if (regenerate) updater.Init();
+                if (regenerate && !updater.Init()) logger::error("Could not reinitialize GPU resources during rollback");
             } catch (...) { logger::error("Unable to restore all processing resources after failed settings apply"); }
             FinishMenuApply(false, std::string("应用失败，已恢复原配置：") + e.what());
         }
@@ -395,6 +479,7 @@ namespace Mus {
         ProcessMenuApply();
 		if (pendingMenuApply) return;
         if (!IsGamePaused.load() || IsRaceSexMenu.load()) RunSceneRefreshes();
+        RunActorRestores();
 		RunUpdateQueue();
 		RunManageResource(false);
 	}
@@ -462,18 +547,20 @@ namespace Mus {
 		ScheduleActorRefresh(e.actor->formID);
 	}
 
+    bool TaskManager::RestoreLoadingDevice() {
+        if (isRevertDone) return true;
+        if (!SetImmediately(false, HasPendingUpdates())) return false;
+        isAfterLoading = false;
+        isRevertDone = true;
+        return true;
+    }
+
 	void TaskManager::RunUpdateQueue()
 	{
 		if (Config::GetSingleton().GetQueueTime())
 			PerformanceLog(std::string("updateSlotQueue"), false, false);
 
-		if (!isAfterLoading && !isRevertDone)
-		{
-            if (!SetImmediately(false))
-                return;
-            isRevertDone = true;
-            logger::info("processing in loading screen done");
-		}
+        if (!isAfterLoading && !RestoreLoadingDevice()) return;
 
 		auto camera = RE::PlayerCamera::GetSingleton();
 		if (!camera)
@@ -503,6 +590,7 @@ namespace Mus {
             if (IsInvalidActor(actor)) {
                 { std::unique_lock lock(isActiveActorsLock); isActiveActors.erase(id); }
                 PNS::ForgetInstalledLayer(id);
+                inputRetries.erase(id);
                 RemoveLastNormalMap(id);
                 geometryRetry.Forget(id);
                 continue;
@@ -512,8 +600,9 @@ namespace Mus {
             if (inRange != wasActive) SetIsActiveActor(id, inRange);
             // Check independently of the old active bit: enabling VRAM saving must
             // also release maps of actors that were already outside the range.
-            if (!inRange && tuning->UpdateDistanceVramSave &&
-                !GetIsUpdating(id) && (IsExistLastNormalMap(id) || PNS::HasInstalledLayer(id))) RemoveNormalMap(actor);
+            if (!inRange && tuning->UpdateDistanceVramSave && !actorRestores.contains(id) &&
+                !GetIsUpdating(id) && (IsExistLastNormalMap(id) || PNS::HasInstalledLayer(id)) &&
+                !DeferSceneRefresh(actor)) RemoveNormalMap(actor);
             if (inRange && !wasActive) QUpdateNormalMap(actor);
         }
 
@@ -545,7 +634,7 @@ namespace Mus {
                 id = it->first;
             }
             auto actor = GetFormByID<RE::Actor*>(id);
-            if (actor && DeferSceneRefresh(actor)) continue;
+            if (actorRestores.contains(id) || (actor && DeferSceneRefresh(actor))) continue;
             if (IsInvalidActor(actor) || !IsActorEnabled(actor)) {
                 geometryRetry.Forget(id);
                 std::lock_guard lock(updateSlotQueueLock);
@@ -556,6 +645,10 @@ namespace Mus {
             // Recheck actual distance at dispatch, rather than waiting for the
             // bounded distance sweep to reach a newly queued/moving actor.
             if (!IsActorInRange(actor) || GetIsUpdating(id)) continue;
+            auto root = actor->loadedData->data3D.get();
+            auto race = actor->GetRace();
+            const auto retryState = geometryRetry.Check(id, reinterpret_cast<std::uintptr_t>(root), race ? race->formID : 0);
+            if (retryState == GeometryRetry::State::CoolingDown) continue;
             const auto condition = ConditionManager::GetSingleton().GetCondition(actor);
             if (!condition.Enable) {
                 std::lock_guard lock(updateSlotQueueLock);
@@ -563,10 +656,6 @@ namespace Mus {
                 pendingBufferGroups.erase(id);
                 continue;
             }
-            auto root = actor->loadedData->data3D.get();
-            auto race = actor->GetRace();
-            const auto retryState = geometryRetry.Check(id, reinterpret_cast<std::uintptr_t>(root), race ? race->formID : 0);
-            if (retryState == GeometryRetry::State::CoolingDown) continue;
             bSlotbit slots;
             {
                 std::lock_guard lock(updateSlotQueueLock);
@@ -595,14 +684,9 @@ namespace Mus {
             }
         }
 
-        if (isAfterLoading)
-        {
+        if (isAfterLoading) {
             isAfterLoading = false;
-            if (SetImmediately(false))
-            {
-                isRevertDone = true;
-                logger::info("processing in loading screen done");
-            }
+            RestoreLoadingDevice();
         }
 
 		if (Config::GetSingleton().GetQueueTime() && inspections > 0)
@@ -958,18 +1042,20 @@ namespace Mus {
                 return;
             }
 
+            std::unordered_set<std::string> incomplete;
             ObjectNormalMapUpdater::UpdateResult textures;
             if (Config::GetSingleton().GetGPUEnable())
-                textures = ObjectNormalMapUpdater::GetSingleton().UpdateObjectNormalMapGPU(a_actorID, a_geoData, a_updateSet);
+                textures = ObjectNormalMapUpdater::GetSingleton().UpdateObjectNormalMapGPU(a_actorID, a_geoData, a_updateSet, incomplete);
             else
-                textures = ObjectNormalMapUpdater::GetSingleton().UpdateObjectNormalMap(a_actorID, a_geoData, a_updateSet);
-            if (textures.empty())
+                textures = ObjectNormalMapUpdater::GetSingleton().UpdateObjectNormalMap(a_actorID, a_geoData, a_updateSet, incomplete);
+            if (textures.empty() && incomplete.empty())
             {
                 logger::error("{:x}::{} : Failed to update object normalmap", a_actorID, a_actorName);
                 return;
             }
 
-            RegisterDelayTask([this, a_actorID, a_actorName, sourceRoot, session, slots, job = std::move(job), expectedBufferEpoch, expectedBufferGroups = std::move(expectedBufferGroups), busyTicket = activeTicket, textures = std::move(textures)]() {
+            auto failures = TextureInputRetries::FailedSlots(a_updateSet, textures, incomplete);
+            RegisterDelayTask([this, a_actorID, a_actorName, sourceRoot, session, slots, job = std::move(job), expectedBufferEpoch, expectedBufferGroups = std::move(expectedBufferGroups), busyTicket = activeTicket, failures = std::move(failures), textures = std::move(textures)]() mutable {
                 if (stoppingComputations.load() || session != PNS::SessionGeneration() || !PNS::SessionActive()) return;
                 auto actor = GetFormByID<RE::Actor*>(a_actorID);
                 if (IsInvalidActor(actor))
@@ -1014,6 +1100,21 @@ namespace Mus {
                     QUpdateNormalMap(actor, BipedObjectSlot::kAll);
                     return;
                 }
+                bSlotbit completed = 0;
+                for (const auto& result : textures)
+                    if (result.slot < 32) completed |= 1u << result.slot;
+                inputRetries.Complete(a_actorID, reinterpret_cast<std::uintptr_t>(root), completed, std::move(failures),
+                    [this, session](TextureInputRetries::Ticket ticket) {
+                        RegisterDelayTask(ticket.delay, [this, session, ticket] {
+                            if (session != PNS::SessionGeneration()) return;
+                            auto* current = GetFormByID<RE::Actor*>(ticket.actor);
+                            const auto identity = IsInvalidActor(current) ? 0 :
+                                reinterpret_cast<std::uintptr_t>(current->loadedData->data3D.get());
+                            if (inputRetries.Consume(ticket, identity) && identity)
+                                QUpdateNormalMap(current, 1u << ticket.slot);
+                        });
+                    });
+                if (textures.empty()) return;
                 PNS::PruneInstalledLayers(a_actorID, liveShapes);
                 // Preserve the first matching result when a geometry appears twice.
                 using ResultIterator = decltype(textures.cbegin());
@@ -1046,6 +1147,18 @@ namespace Mus {
                             index->fallbackByPath[lowLetter(it->texturePath)][it->slot].push_back(it);
                     }
                 }
+                // Only mesh snapshots need the renderer. Rasterize before taking the installation lock.
+                std::unordered_map<std::string_view, PNS::BodyMask> bodyMasks;
+                if (PNS::ModuleEnabled()) {
+                    for (const auto& result : textures) {
+                        if (result.slot != RE::BIPED_OBJECT::kBody || bodyMasks.contains(result.textureName)) continue;
+                        std::vector<RE::BSGeometry*> shapes;
+                        for (const auto& other : textures)
+                            if (other.slot == result.slot && other.textureName == result.textureName)
+                                shapes.push_back(other.geometry);
+                        bodyMasks.emplace(result.textureName, PNS::PrepareBodyMask(actor, shapes));
+                    }
+                }
                 // Serialize material installation and GPU composition with the renderer.
                 MaterialLock materialLock;
                 struct PreparedNormal {
@@ -1062,7 +1175,7 @@ namespace Mus {
                     if (auto extraData = geo->GetExtraData<RE::NiIntegerExtraData>(NoDynamicNormalMapExtraDataName); extraData && extraData->value == 2)
                         return RE::BSVisit::BSVisitControl::kContinue;
 
-                    auto found = textures.end();
+                    ResultIterator found = textures.end();
                     const auto lowerName = lowLetter(geo->name.c_str());
                     if (IsOverlayGeometryName(lowerName))
                     {
@@ -1189,13 +1302,8 @@ namespace Mus {
                                 return RE::BSVisit::BSVisitControl::kContinue;
                             baseTexture = texture;
                             baseView = view;
-                            if (found->slot == RE::BIPED_OBJECT::kBody) {
-                                std::vector<RE::BSGeometry*> shapes;
-                                for (const auto& result : textures)
-                                    if (result.slot == found->slot && result.textureName == found->textureName)
-                                        shapes.push_back(result.geometry);
-                                PNS::ComposeMuBody(actor, shapes, texture, view, found->texturePath, dinoBody);
-                            }
+                            if (const auto mask = bodyMasks.find(found->textureName); mask != bodyMasks.end())
+                                PNS::ComposeMuBody(actor, mask->second, texture, view, found->texturePath, dinoBody);
                         }
                         // The named Mu wrapper is mutable and shared by aliases/fast
                         // reattach. Keep it base-only; pregnancy outputs are private.
@@ -1744,37 +1852,24 @@ namespace Mus {
                     {
                         if (isResetTasks)
                             return EventResult::kContinue;
-                        if (pendingMenuApply || HasPendingUpdates() || ActorVertexHasher::GetSingleton().HasPendingDetection() ||
-                            ObjectNormalMapUpdater::GetSingleton().GetCount() > 0 ||
-                            NormalMapStore::GetSingleton().HasPendingDiskWrites())
-                        {
-                            RE::SendHUDMessage::ShowHUDMessage("MDNM : Some normalmaps are still being updated");
-                            logger::warn("Some normalmaps are still being updated...");
-                            return EventResult::kContinue;
-                        }
-                        const bool debugWasEnabled = Config::GetSingleton().GetDebugTexture();
-                        if (!Mus::Config::GetSingleton().LoadConfig(true)) {
-                            RE::SendHUDMessage::ShowHUDMessage("MDNM : Reload failed; check configuration");
-                            logger::error("Reload failed: invalid or unreadable configuration");
-                            return EventResult::kContinue;
-                        }
-                        if (debugWasEnabled && !Config::GetSingleton().GetDebugTexture())
-                            PNS::RestoreDisabledDebugLayers();
-                        NormalMapStore::GetSingleton().Init();
-                        InitialSetting();
-                        actorWorkState->Clear();
-                        geometryRetry.Clear();
-                        { std::lock_guard lock(updateSlotQueueLock); pendingBufferGroups.clear(); }
-                        const bool rulesLoaded = static_cast<MultipleConfig*>(&Config::GetSingleton())->LoadConditionFile();
-                        ObjectNormalMapUpdater::GetSingleton().Init();
-                        if (!rulesLoaded) {
-                            RE::SendHUDMessage::ShowHUDMessage("MDNM : Settings reloaded; previous conditions retained");
-                            isResetTasks = true;
-                            return EventResult::kContinue;
-                        }
-                        RE::SendHUDMessage::ShowHUDMessage("MDNM : Reload done");
-                        logger::info("Reload done");
                         isResetTasks = true;
+                        if (pendingMenuApply) return EventResult::kContinue;
+                        RuntimeTuning desired;
+                        std::string error;
+                        const auto folder = std::filesystem::path(GetRuntimeSKSEDirectory());
+                        if (!LoadRuntimeSettingsFiles(folder / "MuDynamicNormalMap.ini", folder / "MuDynamicNormalMap_User.ini",
+                            *Config::GetSingleton().GetRuntimeTuning(), desired, error)) {
+                            logger::error("Reload failed: {}", error);
+                            RE::SendHUDMessage::ShowHUDMessage("MDNM : Reload failed; check configuration");
+                            return EventResult::kContinue;
+                        }
+                        pendingMenuApply = MenuApplyRequest{std::move(desired), true,
+                            [](bool success, const std::string& status) {
+                                if (success) logger::info("Reload: {}", status);
+                                else logger::error("Reload failed: {}", status);
+                                RE::SendHUDMessage::ShowHUDMessage(success ? "MDNM : Reloaded, refresh queued" : "MDNM : Reload failed");
+                            }, std::chrono::steady_clock::now()};
+                        ActorVertexHasher::GetSingleton().PauseForMenuApply(true);
                     }
 				}
 				else if (keyCode == 29) //ctrl
@@ -1966,7 +2061,7 @@ namespace Mus {
             {
                 //logger::info("Loading Menu Open");
                 IsInLoading.store(true);
-                if (SetImmediately(true))
+                if (SetImmediately(true, HasPendingUpdates()))
                 {
                     isAfterLoading = true;
                     isRevertDone = false;
@@ -2023,6 +2118,10 @@ bool PNS::QueueMuSlots(RE::Actor* actor, std::uint32_t slots) {
     return Mus::TaskManager::GetSingleton().QUpdateNormalMap(actor, slots, true);
 }
 bool PNS::QueueMuBody(RE::Actor* actor) { return QueueMuSlots(actor, 1u << RE::BIPED_OBJECT::kBody); }
+
+bool PNS::DeferLayerRestore(RE::Actor* actor, std::function<void()> resume) {
+    return Mus::TaskManager::GetSingleton().HoldLayerRestore(actor, std::move(resume));
+}
 
 bool PNS::QueueLayerRestore(std::function<void()> restore) {
     if (!ModuleEnabled() || !SessionActive() || !restore) return false;

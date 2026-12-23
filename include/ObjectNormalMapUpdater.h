@@ -64,6 +64,7 @@ namespace Mus {
 
 		struct NormalMapResult {
 			bool existResource = false;
+            std::size_t auxiliaryKey = 0;
 			bool diskCache = false;
 			std::uint64_t hash = 0;
             TextureMergePriority mergePriority;
@@ -76,8 +77,8 @@ namespace Mus {
 			TextureResourcePtr texture;
 		};
 		typedef std::vector<NormalMapResult> UpdateResult;
-		UpdateResult UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet);
-		UpdateResult UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet);
+		UpdateResult UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete);
+		UpdateResult UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete);
 
 	protected:
 		void onEvent(const FrameEvent& e) override;
@@ -116,20 +117,26 @@ namespace Mus {
 		bool LoadTexture(ID3D11Device* device, ID3D11DeviceContext* context, const std::string& filePath, D3D11_TEXTURE2D_DESC& texDesc, Microsoft::WRL::ComPtr<ID3D11Texture2D>& texOutput, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srvOutput);
 		bool LoadTextureCPU(ID3D11Device* device, ID3D11DeviceContext* context, const std::string& filePath, D3D11_TEXTURE2D_DESC& texDesc, Microsoft::WRL::ComPtr<ID3D11Texture2D>& output);
 
-		bool isValidGPU[2] = {false, false};
+
+        struct GPUResources {
+            bool isValidGPU[2] = {false, false};
+            Shader::ShaderManager::ComputeShader updateNormalMapShader[2] = {nullptr, nullptr};
+            Shader::RasterShaderInfo rasterShaderInfo[2]{};
+            Shader::ShaderManager::ComputeShader mergeTexture[2] = {nullptr, nullptr};
+            Shader::ShaderManager::ComputeShader bleedTexture[2] = {nullptr, nullptr};
+            Shader::ShaderManager::ComputeShader generateMips[2] = {nullptr, nullptr};
+            Microsoft::WRL::ComPtr<ID3D11SamplerState> samplerState[2] = {nullptr, nullptr};
+            Microsoft::WRL::ComPtr<ID3D11Buffer> updateNormalMapBuffer[2] = {nullptr, nullptr};
+            Microsoft::WRL::ComPtr<ID3D11Buffer> mergeTextureBuffer[2] = {nullptr, nullptr};
+            Microsoft::WRL::ComPtr<ID3D11Buffer> generateMipsBuffer[2] = {nullptr, nullptr};
+        } gpu;
 
         const std::string_view UpdateNormalMapShaderName = "UpdateNormalMap";
         const std::string_view MergeTextureShaderName = "MergeTexture";
         const std::string_view BleedTextureShaderName = "BleedTexture";
         const std::string_view GenerateMipsShaderName = "GenerateMips";
 
-		Shader::ShaderManager::ComputeShader updateNormalMapShader[2] = {nullptr, nullptr};
-        Shader::RasterShaderInfo rasterShaderInfo[2]{};
-        Shader::ShaderManager::ComputeShader mergeTexture[2] = {nullptr, nullptr};
-        Shader::ShaderManager::ComputeShader bleedTexture[2] = {nullptr, nullptr};
-        Shader::ShaderManager::ComputeShader generateMips[2] = {nullptr, nullptr};
 
-        Microsoft::WRL::ComPtr<ID3D11SamplerState> samplerState[2] = {nullptr, nullptr};
 
 		struct TextureResourceData {
 			RE::BSGeometry* geometry;
@@ -219,7 +226,6 @@ namespace Mus {
             UINT padding[3];
         };
         static_assert(sizeof(UpdateNormalMapBufferData) % 16 == 0, "Constant buffer must be 16-byte aligned.");
-        Microsoft::WRL::ComPtr<ID3D11Buffer> updateNormalMapBuffer[2] = {nullptr, nullptr};
 
 		struct MergeTextureBufferData {
             UINT width;
@@ -228,7 +234,6 @@ namespace Mus {
             UINT heightStart;
         };
         static_assert(sizeof(MergeTextureBufferData) % 16 == 0, "Constant buffer must be 16-byte aligned.");
-        Microsoft::WRL::ComPtr<ID3D11Buffer> mergeTextureBuffer[2] = {nullptr, nullptr};
 
 		struct GenerateMipsBufferData {
             UINT width;
@@ -242,7 +247,6 @@ namespace Mus {
             UINT srcHeight;
         };
         static_assert(sizeof(GenerateMipsBufferData) % 16 == 0, "Constant buffer must be 16-byte aligned.");
-        Microsoft::WRL::ComPtr<ID3D11Buffer> generateMipsBuffer[2] = {nullptr, nullptr};
 
 		class ShaderBackup {
         public:
@@ -405,7 +409,8 @@ namespace Mus {
 		bool CopySubresourceFromBuffer(ID3D11Device* device, ID3D11DeviceContext* context, std::vector<std::vector<std::uint8_t>>& buffer, std::vector<UINT>& rowPitch, ID3D11Texture2D* dstTexture);
 
         void PostProcessing(ID3D11Device* device, ID3D11DeviceContext* context, ResourceDatas& resourceDatas,
-            UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration);
+            UpdateResult& results, MergedTextureGeometries& mergedTextureGeometries, const TextureCompressionPlan& compression, bool gpuGeneration,
+        const UpdateSet& requested, std::unordered_set<std::string>& incomplete);
 
 		bool MergeTexture(ID3D11Device* device, ID3D11DeviceContext* context, TextureResourceDataPtr& rsourceData, ID3D11Texture2D* dstTex, ID3D11Texture2D* srcTex);
         bool MergeTextureGPU(ID3D11Device* device, ID3D11DeviceContext* context, TextureResourceDataPtr& resourceData, ID3D11UnorderedAccessView* dstUAV, ID3D11Texture2D* dstTex, ID3D11ShaderResourceView* srcSRV);

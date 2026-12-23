@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@ namespace Mus {
         };
         struct Entry {
             std::weak_ptr<Job> job;
+            std::function<void()> restoreLayer;
             std::uint32_t slots = 0;
             bool held = false;
             bool needsScan = false;

@@ -3,6 +3,7 @@
 #include "Condition.h"
 #include "GeometryRetry.h"
 #include "SceneRefreshQueue.h"
+#include "TextureInputRetries.h"
 #include <future>
 #include <optional>
 #include "RuntimeTuning.h"
@@ -32,6 +33,7 @@ namespace Mus {
         bool ChecksSceneRefresh() const;
         bool DeferSceneRefresh(RE::Actor* actor, bool skippedScan = false);
         bool DeferSceneScanIfHeld(RE::FormID id);
+        bool HoldLayerRestore(RE::Actor* actor, std::function<void()> resume);
         using MenuApplyCompletion = std::function<void(bool, const std::string&)>;
         // Called on the SKSE main thread; frame processing waits for a safe apply boundary.
         void QueueMenuApply(const RuntimeTuning& tuning, MenuApplyCompletion completion);
@@ -110,6 +112,7 @@ namespace Mus {
 	private:
         struct MenuApplyRequest {
             RuntimeTuning tuning;
+            bool reloadFiles;
             MenuApplyCompletion completion;
             std::chrono::steady_clock::time_point queuedAt;
         };
@@ -118,7 +121,17 @@ namespace Mus {
         bool menuApplyScheduled = false;
         void ProcessMenuApply();
         void ExecuteMenuApply();
+        bool RestoreLoadingDevice();
         void RefreshRegisteredActors(bool discoverLoaded);
+        void RunActorRestores();
+        struct RestoreRequest {
+            unsigned failures = 0;
+            std::chrono::steady_clock::time_point due{};
+        };
+        // Main thread only. Keep restoration independent of category filters.
+        std::map<RE::FormID, RestoreRequest> actorRestores;
+        RE::FormID restoreCursor = 0;
+        TextureInputRetries inputRetries;
         bool IsActorInRange(RE::Actor* actor) const;
         bool IsActorEnabled(RE::Actor* actor) const;
         void FinishMenuApply(bool success, const std::string& status);

@@ -70,5 +70,18 @@ int main() {
             });
         assert(visited==130 && refused.empty());
     }
+    std::vector<std::uint8_t> alternating(6400);
+    for (unsigned i=0; i<6400; i+=128) alternating[i]=1;
+    auto mixedBlocks=PlanGPURasterChunks(9,alternating,6400);
+    assert(mixedBlocks.size()==100);
+    for (unsigned limit : {6400u, 3200u, 640u}) {
+        unsigned submitted=0, next=9;
+        ForEachRasterBatch(mixedBlocks,limit,[&](auto batch){
+            ++submitted;
+            assert(batch.front().indicesStart==next);
+            next=batch.back().indicesEnd;
+        });
+        assert(next==9+6400*3 && submitted==6400/limit);
+    }
     std::cout << "PASS dispatch classification, absolute IDs, full coverage, homogeneous coalescing; mixed case groups 4096 -> 127\n";
 }
