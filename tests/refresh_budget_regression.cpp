@@ -1,6 +1,7 @@
 #include "../include/ActorRefresh.h"
 #include "../include/AsyncWork.h"
 #include "../include/VertexFaces.h"
+#include "../include/MeshTopologyCache.h"
 #include <cassert>
 #include <thread>
 
@@ -8,6 +9,26 @@ int main() {
     using namespace std::chrono_literals;
     using Mus::ActorRefresh;
     const auto start = ActorRefresh::Clock::time_point{};
+    for (auto gap : {1200ms,1240ms,1250ms,1260ms}) {
+        ActorRefresh spaced;
+        spaced.Request(1, start, false);
+        spaced.Start(1, start);
+        spaced.Request(1, start + gap, false);
+        assert(spaced.Ready(start + gap));
+    }
+    Mus::DeferredRefreshes waiting;
+    Mus::DeferredRefreshes::ReadyQueue ready;
+    waiting.Queue(ready, 10, 1, start + 1s, start);
+    waiting.Queue(ready, 10, 4, start + 2s, start + 100ms);
+    waiting.Promote(ready, start + 1s);
+    assert(ready.empty() && waiting.Waiting().size() == 1);
+    waiting.Retry(ready, 10, 16);
+    assert(ready.empty());
+    waiting.Promote(ready, start + 2s);
+    assert(ready.at(10) == 21 && waiting.Waiting().empty());
+    waiting.Queue(ready, 10, 8, start + 3s, start + 2s);
+    waiting.Queue(ready, 10, 2, start + 2s, start + 2s);
+    assert(ready.at(10) == 31 && waiting.Waiting().empty());
     ActorRefresh refresh;
     assert(refresh.Request(4, start, false) == 4 && refresh.Ready(start));
     auto old = refresh.Start(4, start);
@@ -56,4 +77,25 @@ int main() {
     adjacency.Build(5, {});
     assert(adjacency[3].empty());
     try { adjacency.Build(3, input); assert(false); } catch (const std::out_of_range&) {}
+
+    Mus::MeshTopologyCache topology;
+    std::vector<std::uint8_t> boundary;
+    unsigned builds=0;
+    auto mark=[&](auto& flags){++builds;flags[1]=1;};
+    topology.Prepare(5,input,true,adjacency,boundary,mark);
+    assert(builds==1 && boundary[1] && adjacency[3].size()==3);
+    adjacency.Build(5,{});
+    boundary[1]=0;
+    topology.Prepare(5,input,true,adjacency,boundary,mark);
+    assert(builds==1 && boundary[1] && adjacency[3].size()==3);
+    topology.Prepare(5,input,false,adjacency,boundary,mark);
+    assert(boundary.empty() && builds==1);
+    topology.Prepare(6,input,true,adjacency,boundary,mark);
+    assert(builds==2 && boundary.size()==6);
+    auto changed=input;
+    changed[0]=0;
+    topology.Prepare(5,changed,true,adjacency,boundary,mark);
+    assert(builds==3 && adjacency[0].size()==1);
+    topology.Prepare(5,input,true,adjacency,boundary,mark);
+    assert(builds==3 && adjacency[0].empty());
 }

@@ -47,6 +47,7 @@ struct Dispatch {
     std::mutex updateSlotQueueLock;
     std::map<unsigned,unsigned> updateSlotQueue, actorRestores, pendingBufferGroups;
     std::map<unsigned,ActorRefresh> refreshTiming;
+    DeferredRefreshes deferredRefreshes;
     std::optional<unsigned> priorityQueuedActor;
     bool prioritizeQueueNextFrame=true;
     unsigned lastScanActor=0,lastWaitingActor=0;
@@ -62,7 +63,8 @@ struct Dispatch {
     bool ChecksSceneRefresh(){return scene!=0;}
     bool DeferSceneRefresh(RE::Actor* actor){
         if (actor->formID!=scene) return false;
-        held|=updateSlotQueue.at(scene);updateSlotQueue.erase(scene);return true;
+        held|=updateSlotQueue[scene] | deferredRefreshes.Take(scene);
+        updateSlotQueue.erase(scene);refreshTiming.erase(scene);return true;
     }
     bool GetIsUpdating(unsigned id){return actorWorkState->Contains(id);}
     std::vector<int> GetAllGeometries(RE::Actor*){++captures;return {1};}
@@ -71,7 +73,9 @@ struct Dispatch {
         tickets.push_back(ActorWorkState::Claim(actorWorkState,actor->formID));jobs.push_back(job);return true;
     }
     void request(unsigned id,unsigned slots) {
-        updateSlotQueue[id]|=refreshTiming[id].Request(slots,nowForTest,false);
+        auto& timing=refreshTiming[id];
+        slots=timing.Request(slots,nowForTest,false);
+        deferredRefreshes.Queue(updateSlotQueue,id,slots,timing.Due(),nowForTest);
     }
     void frame(){
 """
@@ -103,6 +107,33 @@ int main(){
     repeated.nowForTest+=1200ms;repeated.frame();
     assert(repeated.captures==2 && repeated.jobs.back()->slots==5);
     assert(repeated.jobs.back()->BeginGeneration());
+    currentActorThreads.size=1;
+    Dispatch pipeline;
+    for(unsigned id : {1,2,3,4})pipeline.request(id,4);
+    pipeline.frame();
+    pipeline.actorWorkState->AwaitInstallation(1);
+    assert(pipeline.actorWorkState->Contains(1));
+    pipeline.frame();
+    assert(pipeline.captures==2);
+    pipeline.actorWorkState->AwaitInstallation(2);
+    pipeline.frame();
+    assert(pipeline.captures==3);
+    pipeline.actorWorkState->AwaitInstallation(3);
+    pipeline.frame();
+    assert(pipeline.captures==3);
+    pipeline.tickets[0].reset();
+    pipeline.frame();
+    assert(pipeline.captures==4);
+
+    Dispatch pending;
+    pending.request(1,4);
+    pending.nowForTest+=100ms;
+    pending.request(1,1);
+    assert(pending.updateSlotQueue.empty());
+    pending.scene=1;
+    pending.frame();
+    assert(pending.held==5 && pending.deferredRefreshes.Waiting().empty());
+    assert(!pending.captures);
 }
 """
 Path(sys.argv[1]).write_text(prefix + loop + suffix,encoding="utf8")

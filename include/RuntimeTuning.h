@@ -57,6 +57,7 @@ namespace Mus {
         float VertexSmoothByAngleThreshold2 = 60.0f;
         int TextureWidth = 2048;
         int TextureHeight = 2048;
+        int MaxTextureSize = 0;
         bool TangentZCorrection = true;
         float DetailStrength = 0.5f;
         bool IgnoreMissingNormalMap = true;

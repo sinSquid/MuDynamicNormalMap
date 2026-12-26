@@ -224,7 +224,8 @@ namespace Mus {
             UINT vertexEnd;
             UINT ownershipPass;
             UINT parallelRaster;
-            UINT padding[3];
+            UINT rasterTileEdge;
+            UINT padding[2];
         };
         static_assert(sizeof(UpdateNormalMapBufferData) % 16 == 0, "Constant buffer must be 16-byte aligned.");
 
@@ -398,8 +399,8 @@ namespace Mus {
 		bool IsDetailNormalMap(const std::string& a_normalMapPath);
         using GeometryIndex = std::unordered_map<RE::BSGeometry*, GeometryData::GeometriesInfo*>;
         static void SetRasterCacheKeys(const GeometryData& data, const UpdateSet& updates,
-            const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo& raster);
-        GeometryIndex LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster = nullptr);
+            const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo* raster, unsigned sizeLimit);
+        GeometryIndex LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster = nullptr, unsigned sizeLimit = 0);
 
 		DirectX::XMVECTOR SlerpVector(const DirectX::XMVECTOR& a, const DirectX::XMVECTOR& b, const float& t);
         bool CreateConstBuffer(ID3D11Device* device, UINT byteWidth, Microsoft::WRL::ComPtr<ID3D11Buffer>& bufferOut);

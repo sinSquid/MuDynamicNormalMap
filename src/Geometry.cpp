@@ -4,6 +4,7 @@
 #include "tiny_gltf.h"
 #include "Geometry.h"
 #include "GeometryContentHash.h"
+#include "MeshTopologyCache.h"
 
 namespace Mus {
     GeometryData::GeometryData(RE::BSGeometry* a_geo) : tp(currentProcessingThreads.load())
@@ -239,13 +240,13 @@ namespace Mus {
         if (Config::GetSingleton().GetGeometryDataTime())
             PerformanceLog(std::string(__func__) + "::" + std::to_string(triCount), false, false);
 
-        vertexToFaceMap.Build(vertCount, indices);
         // Boundary welding only connects vertices from different geometries.
         const bool needBoundary = geometries.size() != 1 || geometries.front().objInfo.vertexStart != 0 ||
             geometries.front().objInfo.vertexEnd != vertCount;
-        std::vector<std::uint64_t> edges;
-        if (needBoundary) {
-            edges.resize(indices.size());
+        static thread_local MeshTopologyCache topology;
+        std::vector<std::uint8_t> isBoundaryVert;
+        topology.Prepare(vertCount, indices, needBoundary, vertexToFaceMap, isBoundaryVert, [&](auto& boundary) {
+            std::vector<std::uint64_t> edges(indices.size());
             tp->Execute([&] {
                 tbb::parallel_for(tbb::blocked_range<std::size_t>(0, triCount), [&](const auto& range) {
                     for (auto i = range.begin(); i != range.end(); ++i) {
@@ -258,24 +259,16 @@ namespace Mus {
                 });
                 tbb::parallel_sort(edges);
             });
-        }
-        std::vector<std::uint8_t> isBoundaryVert(needBoundary ? vertCount : 0);
-        std::size_t i = 0;
-        while (i < edges.size())
-        {
-            std::size_t count = 1;
-            while (i + count < edges.size() && edges[i] == edges[i + count])
-            {
-                count++;
+            for (std::size_t i = 0; i < edges.size();) {
+                auto end = i + 1;
+                while (end < edges.size() && edges[i] == edges[end]) ++end;
+                if (end == i + 1) {
+                    boundary[static_cast<std::uint32_t>(edges[i] >> 32)] = 1;
+                    boundary[static_cast<std::uint32_t>(edges[i])] = 1;
+                }
+                i = end;
             }
-
-            if (count == 1)
-            {
-                isBoundaryVert[static_cast<std::uint32_t>(edges[i] >> 32)] = 1;
-                isBoundaryVert[static_cast<std::uint32_t>(edges[i])] = 1;
-            }
-            i += count;
-        }
+        });
 
         // create pos map for weld
         std::vector<PosEntry> pMap;

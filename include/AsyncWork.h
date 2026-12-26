@@ -11,6 +11,7 @@
 #include <optional>
 #include <utility>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace Mus {
@@ -18,6 +19,19 @@ namespace Mus {
     // Keep their synchronization and actor state independently owned.
     class ActorWorkState {
     public:
+        bool CanCapture(std::size_t workers) const {
+            std::lock_guard lock(mutex);
+            // Keep at most two extra results queued for the frame thread.
+            return actors.size() - installing < workers && actors.size() < workers + 2;
+        }
+        void AwaitInstallation(std::uint32_t id) {
+            std::lock_guard lock(mutex);
+            const auto it = actors.find(id);
+            if (it != actors.end() && !it->second) {
+                it->second = true;
+                ++installing;
+            }
+        }
         std::size_t Count() const {
             std::lock_guard lock(mutex);
             return actors.size();
@@ -32,12 +46,16 @@ namespace Mus {
         }
         void Set(std::uint32_t id, bool busy) {
             std::lock_guard lock(mutex);
-            if (busy) actors.insert(id);
-            else actors.erase(id);
+            if (busy) actors.try_emplace(id, false);
+            else if (const auto it = actors.find(id); it != actors.end()) {
+                if (it->second) --installing;
+                actors.erase(it);
+            }
         }
         void Clear() {
             std::lock_guard lock(mutex);
             actors.clear();
+            installing = 0;
         }
         static std::shared_ptr<void> Claim(const std::shared_ptr<ActorWorkState>& state, std::uint32_t id) {
             auto ticket = std::shared_ptr<void>(nullptr, [state, id](void*) { state->Set(id, false); });
@@ -46,7 +64,8 @@ namespace Mus {
         }
     private:
         mutable std::mutex mutex;
-        std::unordered_set<std::uint32_t> actors;
+        std::unordered_map<std::uint32_t, bool> actors;
+        std::size_t installing = 0;
     };
 
     // A delay of N preserves the old N wrappers + one execution-pump semantics.

@@ -3,6 +3,15 @@
 #include <iostream>
 int main() {
     using namespace Mus;
+    assert(RasterTileEdge(4096,4096,true)==8 && RasterTileEdge(2048,2048,true)==4);
+    assert(RasterTileEdge(4096,4096,false)==1 && RasterTileEdge(2049,2048,true)==1);
+    for (unsigned edge : {1u,4u,8u}) {
+        const auto limit=RasterChunkLimit(5000000,edge);
+        assert(limit*edge*edge==65535*64);
+        const auto split=PlanGPURasterChunks(6,limit+1,limit,[](auto,auto,bool&){return true;});
+        assert(split.size()==2 && split.back().indicesEnd==6+(limit+1)*3);
+        for(auto chunk:split) assert(((chunk.indicesEnd-chunk.indicesStart)/3*edge*edge+63)/64<=65535);
+    }
     std::vector<std::uint8_t> faces(4096);
     auto chunks=PlanGPURasterChunks(9,faces,4096);
     assert(chunks.size()==1 && !chunks[0].parallelRaster && chunks[0].indicesStart==9 && chunks[0].indicesEnd==12297);

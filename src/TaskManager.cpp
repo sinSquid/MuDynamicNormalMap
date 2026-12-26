@@ -78,6 +78,7 @@ namespace Mus {
         restoreCursor = 0;
         inputRetries.clear();
         updateSlotQueue.clear();
+        deferredRefreshes.Clear();
         refreshTiming.clear();
         pendingBufferGroups.clear();
         priorityQueuedActor.reset();
@@ -101,10 +102,11 @@ namespace Mus {
         auto* entry = sceneRefresh.Observe(id, inScene, skippedScan, SceneRefreshQueue::Clock::now(), kAll);
         if (!entry) return false;
         sceneRefreshTracking.store(true);
+        entry->slots |= deferredRefreshes.Take(id);
+        refreshTiming.erase(id);
         if (const auto queued = updateSlotQueue.find(id); queued != updateSlotQueue.end()) {
             entry->slots |= queued->second;
             updateSlotQueue.erase(queued);
-            refreshTiming.erase(id);
         }
         return true;
     }
@@ -253,7 +255,9 @@ namespace Mus {
             std::lock_guard lock(updateSlotQueueLock);
             // Preserve requests that arrived before the actor registry was captured.
             for (const auto& [id, _] : updateSlotQueue) pending.try_emplace(id);
+            for (const auto& [id, _] : deferredRefreshes.Waiting()) pending.try_emplace(id);
             updateSlotQueue.clear();
+            deferredRefreshes.Clear();
             refreshTiming.clear();
             pendingBufferGroups.clear();
         }
@@ -600,7 +604,12 @@ namespace Mus {
             auto actor = GetFormByID<RE::Actor*>(id);
             if (IsInvalidActor(actor)) {
                 { std::unique_lock lock(isActiveActorsLock); isActiveActors.erase(id); }
-                { std::lock_guard lock(updateSlotQueueLock); refreshTiming.erase(id); }
+                {
+                    std::lock_guard lock(updateSlotQueueLock);
+                    const auto deferred = deferredRefreshes.Take(id);
+                    refreshTiming.erase(id);
+                    if (deferred) updateSlotQueue[id] |= deferred;
+                }
                 PNS::ForgetInstalledLayer(id);
                 inputRetries.erase(id);
                 RemoveLastNormalMap(id);
@@ -619,6 +628,18 @@ namespace Mus {
         }
 
         const auto scanStart = GeometryRetry::Clock::now();
+        std::array<RE::FormID, 32> waitingActors{};
+        std::size_t waitingCount = 0;
+        {
+            std::lock_guard lock(updateSlotQueueLock);
+            const auto now = ActorRefresh::Clock::now();
+            deferredRefreshes.Promote(updateSlotQueue, now);
+            if (!deferredRefreshes.Waiting().empty() && ChecksSceneRefresh())
+                waitingCount = deferredRefreshes.ObserveDue(waitingActors, now);
+        }
+        for (std::size_t i = 0; i < waitingCount; ++i) {
+            if (auto* actor = GetFormByID<RE::Actor*>(waitingActors[i])) DeferSceneRefresh(actor);
+        }
         unsigned scans = 0;
         // Alternate priority frames with an unconditional round-robin first turn.
         // Even a single slow player scan cannot starve the rest of the queue.
@@ -627,10 +648,10 @@ namespace Mus {
         const auto workers = inspectionLimit ? currentActorThreads.load() : nullptr;
         const auto capacity = workers ? workers->GetThreads() : 0;
         for (; inspections < inspectionLimit; ++inspections) {
-            // Keep requests as slot masks until a worker can own the snapshot.
-            // A completed job still owns its slot until installation releases it.
+            // Keep queued work as slot masks. Finished jobs retain actor ownership
+            // through installation but release their compute capacity.
             if (scans >= 2 || (inspections && GeometryRetry::Clock::now() - scanStart >= std::chrono::milliseconds(2))) break;
-            const bool available = actorWorkState->Count() < capacity;
+            const bool available = actorWorkState->CanCapture(capacity);
             if (!available && !ChecksSceneRefresh()) break;
             const bool allowPriority = available && !inspections && prioritizeQueueNextFrame;
             if (available && !inspections) prioritizeQueueNextFrame = !prioritizeQueueNextFrame;
@@ -672,11 +693,6 @@ namespace Mus {
             auto race = actor->GetRace();
             const auto retryState = geometryRetry.Check(id, reinterpret_cast<std::uintptr_t>(root), race ? race->formID : 0);
             if (retryState == GeometryRetry::State::CoolingDown) continue;
-            {
-                std::lock_guard lock(updateSlotQueueLock);
-                const auto timing = refreshTiming.find(id);
-                if (timing != refreshTiming.end() && !timing->second.Ready(ActorRefresh::Clock::now())) continue;
-            }
             const auto condition = ConditionManager::GetSingleton().GetCondition(actor);
             if (!condition.Enable) {
                 std::lock_guard lock(updateSlotQueueLock);
@@ -708,12 +724,12 @@ namespace Mus {
             if (geometries.empty()) {
                 if (!geometryRetry.Failed(id, reinterpret_cast<std::uintptr_t>(root), race ? race->formID : 0)) {
                     std::lock_guard lock(updateSlotQueueLock);
-                    updateSlotQueue[id] |= slots;
+                    deferredRefreshes.Retry(updateSlotQueue, id, slots);
                 }
             } else {
                 if (!QUpdateNormalMapImpl(actor, std::move(geometries), slots, condition, capture) && !stoppingComputations.load()) {
                     std::lock_guard lock(updateSlotQueueLock);
-                    updateSlotQueue[id] |= slots;
+                    deferredRefreshes.Retry(updateSlotQueue, id, slots);
                 }
             }
         }
@@ -828,7 +844,10 @@ namespace Mus {
             if (session != PNS::SessionGeneration() || IsSaveLoading.load()) return false;
             if (sceneRefresh.MergeHeld(id, bipedSlot)) return true;
             reactivatedBuffers = pendingBufferGroups.erase(id) != 0;
-            updateSlotQueue[id] |= refreshTiming[id].Request(bipedSlot, ActorRefresh::Clock::now(), immediate || isImmediately.load());
+            const auto now = ActorRefresh::Clock::now();
+            auto& timing = refreshTiming[id];
+            const auto slots = timing.Request(bipedSlot, now, immediate || isImmediately.load());
+            deferredRefreshes.Queue(updateSlotQueue, id, slots, timing.Due(), now);
             priorityQueuedActor = id;
         }
         if (reactivatedBuffers) geometryRetry.Forget(id);
@@ -1100,6 +1119,7 @@ namespace Mus {
             }
 
             auto failures = TextureInputRetries::FailedSlots(a_updateSet, textures, incomplete);
+            actorWorkState->AwaitInstallation(a_actorID);
             RegisterDelayTask([this, a_actorID, a_actorName, sourceRoot, session, slots, job = std::move(job), expectedBufferEpoch, expectedBufferGroups = std::move(expectedBufferGroups), busyTicket = activeTicket, failures = std::move(failures), textures = std::move(textures)]() mutable {
                 if (stoppingComputations.load() || session != PNS::SessionGeneration() || !PNS::SessionActive()) return;
                 auto actor = GetFormByID<RE::Actor*>(a_actorID);

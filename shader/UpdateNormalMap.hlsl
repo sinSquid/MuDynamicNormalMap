@@ -15,6 +15,7 @@ cbuffer ConstBuffer : register(b0)
     uint vertexEnd;
     uint ownershipPass; // 0: claim pixels; 1: shade only the final owner.
     uint parallelRaster;
+    uint rasterTileEdge; // 0: original dispatch, 4/8: adjacent lanes share a triangle.
 };
 
 StructuredBuffer<float2> uvs        : register(t1); // a_data->uvs
@@ -70,9 +71,11 @@ int FirstLaneCoordinate(int coordinate, uint size, uint stride, uint lane)
 void CSMain(uint3 threadID : SV_DispatchThreadID)
 {
     if (texWidth == 0 || texHeight == 0) return;
-    const uint index = indicesStart + threadID.x * 3;
-    if (index + 2 >= indicesEnd)
+    uint shift = rasterTileEdge == 8 ? 3 : (rasterTileEdge == 4 ? 2 : 0);
+    uint faceIndex = threadID.x >> (shift * 2);
+    if (indicesEnd <= indicesStart || faceIndex >= (indicesEnd - indicesStart) / 3)
         return;
+    const uint index = indicesStart + faceIndex * 3;
 
     uint i0 = indices[index + 0];
     uint i1 = indices[index + 1];
@@ -115,19 +118,22 @@ void CSMain(uint3 threadID : SV_DispatchThreadID)
     int2 maxP = (int2)ceil(maxBB);
     uint2 extent = uint2(maxP - minP + 1);
     // Host preflight caps every box and their total before either dispatch.
-    bool split = parallelRaster != 0 && extent.x * extent.y > 32768;
+    bool split = shift == 0 && parallelRaster != 0 && extent.x * extent.y > 32768;
     uint sx = split && texWidth >= 8 ? 8 : 1;
     uint sy = split && texHeight >= 8 ? 8 : 1;
     if (threadID.y >= sx * sy) return;
     uint lx = threadID.y % sx, ly = threadID.y / sx;
+    int step = 1 << shift;
+    uint mask = (uint)step - 1;
+    int2 start = minP + int2(threadID.x & mask, (threadID.x >> shift) & mask);
 
     float2 invTexSize = rcp(float2(texWidth, texHeight));
 
-    for (int y = split ? FirstLaneCoordinate(minP.y, texHeight, sy, ly) : minP.y;
-         y <= maxP.y; y = split ? FirstLaneCoordinate(y + 1, texHeight, sy, ly) : y + 1)
+    for (int y = split ? FirstLaneCoordinate(minP.y, texHeight, sy, ly) : start.y;
+         y <= maxP.y; y = split ? FirstLaneCoordinate(y + 1, texHeight, sy, ly) : y + step)
     {
-        for (int x = split ? FirstLaneCoordinate(minP.x, texWidth, sx, lx) : minP.x;
-             x <= maxP.x; x = split ? FirstLaneCoordinate(x + 1, texWidth, sx, lx) : x + 1)
+        for (int x = split ? FirstLaneCoordinate(minP.x, texWidth, sx, lx) : start.x;
+             x <= maxP.x; x = split ? FirstLaneCoordinate(x + 1, texWidth, sx, lx) : x + step)
         {
             float2 xy = float2((float)x, (float)y);
             float2 p = xy + float2(0.5f, 0.5f);

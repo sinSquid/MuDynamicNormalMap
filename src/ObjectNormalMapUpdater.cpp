@@ -277,27 +277,31 @@ namespace Mus {
 	}
 
     void ObjectNormalMapUpdater::SetRasterCacheKeys(const GeometryData& data, const UpdateSet& updates,
-        const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo& raster)
+        const GeometryIndex& geometryByIdentity, const Shader::RasterShaderInfo* raster, unsigned sizeLimit)
     {
         const auto vertices = std::span(data.vertices);
-        const auto positionsHash = raster.usesVertexPositions ? XXH3_64bits(vertices.data(), vertices.size_bytes()) : 0;
+        const auto positionsHash = raster && raster->usesVertexPositions ? XXH3_64bits(vertices.data(), vertices.size_bytes()) : 0;
         for (const auto& update : updates) {
             auto& geometry = *geometryByIdentity.at(update.first);
-            const auto legacyHash = geometry.mergePriority.materialAndGeometry;
-            if (!raster.usesVertexPositions) {
-                geometry.hash = RasterShaderComponentHash(legacyHash, raster.bytecodeHash);
+            auto component = geometry.mergePriority.materialAndGeometry;
+            if (sizeLimit) {
+                const std::array<std::uint64_t, 3> parts{0x4d444e4d43415031ull, component, sizeLimit};
+                component = XXH3_64bits(parts.data(), sizeof(parts));
+            }
+            if (!raster || !raster->usesVertexPositions) {
+                geometry.hash = raster ? RasterShaderComponentHash(component, raster->bytecodeHash) : component;
                 continue;
             }
             const auto& info = geometry.objInfo;
             const auto local = vertices.subspan(info.vertexStart, info.vertexCount());
             geometry.mergePriority.localPositions = XXH3_64bits(local.data(), local.size_bytes());
             geometry.mergePriority.firstIndex = info.indicesStart;
-            geometry.hash = RasterPositionComponentHash(legacyHash, raster.bytecodeHash, positionsHash,
+            geometry.hash = RasterPositionComponentHash(component, raster->bytecodeHash, positionsHash,
                 info.vertexStart, info.vertexEnd, info.indicesStart, info.indicesEnd);
         }
     }
 
-	ObjectNormalMapUpdater::GeometryIndex ObjectNormalMapUpdater::LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster)
+	ObjectNormalMapUpdater::GeometryIndex ObjectNormalMapUpdater::LoadCacheResource(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, MergedTextureGeometries& mergedTextureGeometries, ResourceDatas& resourceDatas, UpdateResult& results, const std::string& generationSignature, const Shader::RasterShaderInfo* raster, unsigned sizeLimit)
 	{
         constexpr auto functionName = __func__;
         // Geometry storage stays fixed throughout this batch. Retain the first
@@ -318,7 +322,8 @@ namespace Mus {
             geometry.mergePriority.materialAndGeometry = geometry.hash;
             return false;
         });
-        if (raster && !a_updateSet.empty()) SetRasterCacheKeys(*a_data, a_updateSet, geometryByIdentity, *raster);
+        if ((raster || sizeLimit) && !a_updateSet.empty())
+            SetRasterCacheKeys(*a_data, a_updateSet, geometryByIdentity, raster, sizeLimit);
 
         std::sort(a_updateSet.begin(), a_updateSet.end(), [&](const auto& a, const auto& b) {
             const auto* first = geometryByIdentity.at(a.first);
@@ -519,7 +524,7 @@ namespace Mus {
         const auto compression = SelectTextureCompression(tuning->TextureCompress, tuning->TextureCompressQuality,
             sl.IsSecondGPU(), isImmediately.load());
         const auto generationSignature = BatchGenerationSignature(tuning, false, compression);
-        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature);
+        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, nullptr, tuning->MaxTextureSize);
 
         const bool tangentZCorrection = Config::GetSingleton().GetTangentZCorrection();
 
@@ -595,6 +600,8 @@ namespace Mus {
             if (!dstDesc.Width) dstDesc.Width = Config::GetSingleton().GetTextureWidth();
             if (!dstDesc.Height) dstDesc.Height = Config::GetSingleton().GetTextureHeight();
             if (!dstDesc.Width || !dstDesc.Height) return {};
+            LimitTextureSize(dstDesc.Width, dstDesc.Height, tuning->MaxTextureSize,
+                compression.backend != TextureCompressionBackend::None);
             dstDesc.MipLevels = Config::GetSingleton().GetUseMipMap()
                 ? std::bit_width(std::max(dstDesc.Width, dstDesc.Height)) : 1;
 
@@ -943,7 +950,7 @@ namespace Mus {
         const auto compression = SelectTextureCompression(tuning->TextureCompress, tuning->TextureCompressQuality,
             sl.IsSecondGPU(), isImmediately.load());
         const auto generationSignature = BatchGenerationSignature(tuning, true, compression);
-        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &gpu.rasterShaderInfo[isSecondGPUEnabled]);
+        const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &gpu.rasterShaderInfo[isSecondGPUEnabled], tuning->MaxTextureSize);
         // Disk lookup may outlive the captured mesh. Claim the batch immediately
         // before uploading buffers or returning cached results for installation.
         if (!beginGeneration()) return {};
@@ -1034,6 +1041,8 @@ namespace Mus {
             if (!dstDesc.Width) dstDesc.Width = Config::GetSingleton().GetTextureWidth();
             if (!dstDesc.Height) dstDesc.Height = Config::GetSingleton().GetTextureHeight();
             if (!dstDesc.Width || !dstDesc.Height) return {};
+            LimitTextureSize(dstDesc.Width, dstDesc.Height, tuning->MaxTextureSize,
+                compression.backend != TextureCompressionBackend::None);
             dstDesc.MipLevels = Config::GetSingleton().GetUseMipMap()
                 ? std::bit_width(std::max(dstDesc.Width, dstDesc.Height)) : 1;
 
@@ -1045,7 +1054,10 @@ namespace Mus {
             const auto subResolution = std::max(1u, 4096u / (1u << divideTaskQ));
             const auto subSize = directDispatch ? 1u : std::min(totalTris,
                 std::max(1u, (dstDesc.Width / subResolution) * (dstDesc.Height / subResolution)));
-            const auto chunks = PlanGPURasterChunks(objInfo.indicesStart, totalTris, (totalTris + subSize - 1) / subSize,
+            const auto edge = RasterTileEdge(dstDesc.Width, dstDesc.Height,
+                gpu.rasterShaderInfo[isSecondGPUEnabled].supportsTiledRaster);
+            const auto batchTriangles = (totalTris + subSize - 1) / subSize;
+            const auto chunks = PlanGPURasterChunks(objInfo.indicesStart, totalTris, RasterChunkLimit(batchTriangles, edge),
                 [&](std::uint32_t begin, std::uint32_t end, bool& parallel) {
                     for (auto index = begin; index < end; index += 3) {
                         const auto i0 = a_data->indices[index], i1 = a_data->indices[index + 1], i2 = a_data->indices[index + 2];
@@ -1148,6 +1160,9 @@ namespace Mus {
                 parameters.indicesEnd = chunk.indicesEnd;
                 parameters.ownershipPass = phase;
                 parameters.parallelRaster = chunk.parallelRaster;
+                // Wide UV blocks keep their original 64-lane budget and wrapping rules.
+                const auto tile = chunk.parallelRaster ? 1u : edge;
+                parameters.rasterTileEdge = tile > 1 ? tile : 0;
                 std::optional<GPUTimeScope> timing;
                 if (measureGPU)
                     timing.emplace(device, context, std::string(_func_) + "::" + GetHexStr(a_actorID) + "::" +
@@ -1170,7 +1185,7 @@ namespace Mus {
                     context->CSSetUnorderedAccessViews(0, static_cast<UINT>(std::size(outputs)), outputs, nullptr);
                     context->CSSetSamplers(0, 1, gpu.samplerState[isSecondGPUEnabled].GetAddressOf());
                     const auto triangleCount = (chunk.indicesEnd - chunk.indicesStart) / 3;
-                    context->Dispatch((triangleCount + 63) / 64, chunk.parallelRaster ? 64 : 1, 1);
+                    context->Dispatch((triangleCount * tile * tile + 63) / 64, chunk.parallelRaster ? 64 : 1, 1);
                 }
                 if (timing) timing->Finish();
                 return true;
@@ -1185,7 +1200,7 @@ namespace Mus {
                 } else {
                     std::atomic_bool batchSucceeded{true};
                     FutureBatch gpuTasks;
-                    ForEachRasterBatch(chunks, (totalTris + subSize - 1) / subSize, [&](auto batch) {
+                    ForEachRasterBatch(chunks, batchTriangles, [&](auto batch) {
                         gpuTasks.Submit(*gpuTask, [&, batch, phase, phaseLabel] {
                             for (const auto& chunk : batch) {
                                 if (batchSucceeded.load(std::memory_order_relaxed) && dispatchChunk(chunk, phase, phaseLabel))
@@ -2223,8 +2238,8 @@ namespace Mus {
 				{
 					if (i > 0)
 					{
-						if (Config::GetSingleton().GetGPUForceSync())
-							WaitForGPU(device, context).Wait();
+                        // The first pass has unbound its UAV on this same immediate
+                        // context. The following SRV read is ordered by D3D11.
 						srcTex = texInOut;
 						srcSRV = resourceData->generateMipsData.srvs[0];
 					}
@@ -2836,8 +2851,8 @@ namespace Mus {
 		
         {
             Shader::ShaderLockGuard slg(sl);
-            context->Flush();
             context->End(query.Get());
+            context->Flush();
         }
 		logger::trace("Wait for Renderer...");
 	}
@@ -2850,7 +2865,7 @@ namespace Mus {
 		while (true) {
             {
                 Shader::ShaderLockGuard slg(sl);
-                hr = context->GetData(query.Get(), nullptr, 0, 0);
+                hr = context->GetData(query.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             }
 			if (FAILED(hr))
 				break;

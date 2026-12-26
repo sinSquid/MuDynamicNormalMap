@@ -10,6 +10,7 @@ implementation = source[start:finish].replace("SceneRefreshQueue::Clock::now()",
 
 fixture = r"""
 #include "SceneRefreshQueue.h"
+#include "ActorRefresh.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -57,6 +58,7 @@ struct TaskManager {
     SceneRefreshQueue sceneRefresh;
     std::map<RE::FormID,bSlotbit> updateSlotQueue;
     std::map<RE::FormID,int> refreshTiming;
+    DeferredRefreshes deferredRefreshes;
     std::map<RE::FormID,int> pendingBufferGroups, actorRestores, inputRetries;
     RE::FormID restoreCursor=0;
     std::optional<RE::FormID> priorityQueuedActor;

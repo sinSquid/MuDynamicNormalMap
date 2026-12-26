@@ -79,12 +79,13 @@ namespace Mus {
             MakeSetting<&RuntimeTuning::VertexSmoothByAngleThreshold2>("Geometry", "VertexSmoothByAngleThreshold2", "角度平滑最大强度阈值", "作者范围0–90度；起始阈值必须小于最大强度阈值。", SettingType::Float, 0, 90, "", ApplyPolicy::Regenerate, false, 0, 90),
             MakeSetting<&RuntimeTuning::TextureWidth>("Texture", "TextureWidth", "最小纹理宽度", "D3D11纹理尺寸1–16384；建议使用2的幂，较高分辨率增加显存和生成耗时。", SettingType::Integer, 1, 16384, "", ApplyPolicy::Regenerate, false, 1, 16384),
             MakeSetting<&RuntimeTuning::TextureHeight>("Texture", "TextureHeight", "最小纹理高度", "D3D11纹理尺寸1–16384；建议使用2的幂，较高分辨率增加显存和生成耗时。", SettingType::Integer, 1, 16384, "", ApplyPolicy::Regenerate, false, 1, 16384),
+            MakeSetting<&RuntimeTuning::MaxTextureSize>("Texture", "MaxTextureSize", "法线输出最大边长", "0 表示不限。超过上限时等比缩小，优先于最小宽高。建议 2048 或 4096。", SettingType::Integer, 0, 16384, "", ApplyPolicy::Regenerate, false, 0, 16384),
             MakeSetting<&RuntimeTuning::TangentZCorrection>("Texture", "TangentZCorrection", "修正切线法线蓝色通道", "更改后重新生成法线。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Regenerate, false, 0, 1),
             MakeSetting<&RuntimeTuning::DetailStrength>("Texture", "DetailStrength", "细节法线强度", "更改后重新生成法线。", SettingType::Float, 0, 1, "", ApplyPolicy::Regenerate, false, 0, 1),
             MakeSetting<&RuntimeTuning::IgnoreMissingNormalMap>("Texture", "IgnoreMissingNormalMap", "原法线缺失时仍生成", "更改后重新生成法线。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Regenerate, false, 0, 1),
             MakeSetting<&RuntimeTuning::GPUEnable>("Performance", "GPUEnable", "启用GPU生成", "保存后重启游戏生效，避免运行期间重建设备或后台检测资源。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Restart, false, 0, 1),
             MakeSetting<&RuntimeTuning::GPUDeviceIndex>("Performance", "GPUDeviceIndex", "GPU设备索引", "保存后重启游戏生效，避免运行期间重建设备或后台检测资源。 -1自动选择第二GPU，0为主GPU，正数为设备索引。", SettingType::Integer, -1, 16, "", ApplyPolicy::Restart, false, -1, 2147483647),
-            MakeSetting<&RuntimeTuning::GPUForceSync>("Performance", "GPUForceSync", "强制GPU同步", "立即应用于后续操作。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Immediate, false, 0, 1),
+            MakeSetting<&RuntimeTuning::GPUForceSync>("Performance", "GPUForceSync", "强制GPU同步", "在压缩和跨显卡复制前等待 GPU。普通单卡扩色和 mip 生成连续提交。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Immediate, false, 0, 1),
             MakeSetting<&RuntimeTuning::DeferDuringSexLab>("Performance", "DeferDuringSexLab", "SexLab 场景延迟法线更新", "暂停场景参与者的法线刷新。离场后合并部位并补刷。需要 SexLab.esm。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Immediate, false, 0, 1),
             MakeSetting<&RuntimeTuning::UpdateDistanceVramSave>("Performance", "UpdateDistanceVramSave", "释放远处角色显存", "立即应用于后续操作。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Immediate, false, 0, 1),
             MakeSetting<&RuntimeTuning::UseMipMap>("Performance", "UseMipMap", "生成Mip贴图", "附加Mip层约增加三分之一显存，可能改善采样性能；更改后重新生成。", SettingType::Boolean, 0, 1, "", ApplyPolicy::Regenerate, false, 0, 1),
@@ -145,7 +146,7 @@ namespace Mus {
                 "RealtimeDetect", "DetectTickMS", "DetectDistance", "RealtimeDetectHead", "DetectTextureChange",
                 "GPUForceSync", "DeferDuringSexLab", "UpdateDistance", "UpdateDistanceVramSave", "UseMipMap", "AutoTaskQ", "EcoreUse",
                 "TaskQTickMS", "TextureCompress", "TextureCompressQuality", "DiskCache", "DiskCacheLimitMB", "ClearDiskCache",
-                "TextureWidth", "TextureHeight", "DetailStrength", "TangentZCorrection", "IgnoreMissingNormalMap",
+                "TextureWidth", "TextureHeight", "MaxTextureSize", "DetailStrength", "TangentZCorrection", "IgnoreMissingNormalMap",
                 "WeldDistance", "BoundaryWeldDistance", "WeldAccuracy", "NormalSmoothDegree", "AllowInvertNormalSmooth",
                 "VertexSmoothByAngle", "VertexSmoothByAngleThreshold1", "VertexSmoothByAngleThreshold2", "logLevel"
             };
@@ -250,6 +251,9 @@ namespace Mus {
     inline bool NormalizeRuntimeTuning(const RuntimeTuning& input, RuntimeTuning& normalized, std::string& error) {
         for (const auto& setting : GetSettingsCatalog())
             if (!ValidateSettingValue(setting, setting.read(input), error)) return false;
+        if (input.MaxTextureSize > 0 && input.MaxTextureSize < 4) {
+            error = "法线输出最大边长可填 0 或 4–16384。"; return false;
+        }
         if (input.AllowInvertNormalSmooth && input.NormalSmoothDegree > 90.0f) {
             error = "允许反向法线时，法线平滑角度必须在0–90度。"; return false;
         }
@@ -337,6 +341,19 @@ namespace Mus {
             if (setting.policy == ApplyPolicy::Restart) setting.assign(to, setting.read(from));
     }
 
+    inline void LimitTextureSize(unsigned& width, unsigned& height, unsigned limit, bool compressed) {
+        const auto longest = std::max(width, height);
+        if (!limit || longest <= limit) return;
+        // Both dimensions are at most the D3D11 texture limit (16384).
+        width = std::max(1u, (width * limit + longest / 2) / longest);
+        height = std::max(1u, (height * limit + longest / 2) / longest);
+        if (compressed) {
+            // D3D11 requires complete 4x4 blocks at the top BC7 level.
+            width = std::max(4u, width & ~3u);
+            height = std::max(4u, height & ~3u);
+        }
+    }
+
     inline std::string RuntimeGenerationSignature(const RuntimeTuning& values, bool gpuGeneration) {
         // CPU and GPU generation intentionally use different interpolation and
         // sampling paths. Restart-only settings are normally omitted below, but
@@ -344,6 +361,8 @@ namespace Mus {
         std::string signature = gpuGeneration ? "MuGenerationV7;GPUEnable=1;" : "MuGenerationV7;GPUEnable=0;";
         for (const auto& setting : GetSettingsCatalog()) {
             if (setting.policy != ApplyPolicy::Regenerate) continue;
+            // Add the cap to the cache key separately so it cannot reorder overlapping layers.
+            if (std::string_view(setting.key) == "MaxTextureSize") continue;
             signature += setting.section; signature += '/'; signature += setting.key;
             signature += '='; signature += SettingValueText(setting, values); signature += ';';
         }

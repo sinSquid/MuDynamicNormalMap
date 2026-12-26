@@ -7,6 +7,18 @@
 #include <vector>
 
 namespace Mus {
+    // A tile lane owns a fixed residue class. A wrapped texel must never
+    // belong to two lanes of the same triangle, even across multiple periods.
+    inline unsigned RasterTileEdge(unsigned width, unsigned height, bool supported) {
+        if (!supported || std::min(width, height) < 1024) return 1;
+        const unsigned edge = std::min(width, height) >= 4096 ? 8 : 4;
+        return width % edge == 0 && height % edge == 0 ? edge : 1;
+    }
+
+    inline unsigned RasterChunkLimit(unsigned requested, unsigned edge) {
+        return std::min(requested, (64u * 65535u) / (edge * edge));
+    }
+
     struct GPURasterChunk {
         std::uint32_t indicesStart, indicesEnd;
         bool parallelRaster;

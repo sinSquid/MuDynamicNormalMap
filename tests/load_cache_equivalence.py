@@ -28,8 +28,8 @@ def body(source, name):
             "return BeforeTextureMerge(geometryByIdentity.at(a.first)->objInfo.vertexCount(), geometryByIdentity.at(a.first)->hash, geometryByIdentity.at(b.first)->objInfo.vertexCount(), geometryByIdentity.at(b.first)->hash);")
     # Signature construction is tested separately. Preserve the same deterministic
     # hash service for old two-argument and new batch-signature call sites.
-    extracted = extracted.replace("const std::string& generationSignature, const Shader::RasterShaderInfo* raster)",
-                                 "const std::string& generationSignature = {}, const Shader::RasterShaderInfo* raster = nullptr)", 1)
+    extracted = extracted.replace("const std::string& generationSignature, const Shader::RasterShaderInfo* raster, unsigned sizeLimit)",
+                                 "const std::string& generationSignature = {}, const Shader::RasterShaderInfo* raster = nullptr, unsigned sizeLimit = 0)", 1)
     return extracted.replace("const std::string& generationSignature)",
                              "const std::string& generationSignature = std::string{})", 1)
 
@@ -236,6 +236,20 @@ int main() {
         for (const auto& result : results)
             Check(result.texture == store.cache.at(components.front()), "cache alias representative differs", 12000);
     } while (std::next_permutation(permutation.begin(), permutation.end()));
+    for (bool gpu : {false, true}) {
+        Shader::RasterShaderInfo shader{19, false};
+        auto data = std::make_shared<GeometryData>(*canonical);
+        UpdateSet updates;
+        for (unsigned i = 0; i < 3; ++i) updates.push_back({&objects[i], setting});
+        UpdateResult results; ResourceDatas resources; MergedTextureGeometries merged;
+        Optimized(7, data, updates, merged, resources, results, {}, gpu ? &shader : nullptr, 4096);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto& entry = data->geometries[i];
+            const auto old = GetHash(setting, 10 + i);
+            Check(entry.mergePriority.materialAndGeometry == old && entry.hash != old,
+                "size cap must affect cache keys only", 12002);
+        }
+    }
     // Only one mesh needs an image; 63 others contribute to the shared weld/position context.
     std::array<RE::BSGeometry, 64> weldGroup;
     for (bool positions : {false, true}) for (bool hasOutput : {false, true}) {

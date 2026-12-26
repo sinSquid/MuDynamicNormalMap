@@ -12,9 +12,10 @@ namespace Mus::Shader {
     struct RasterShaderInfo {
         std::uint64_t bytecodeHash{};
         bool usesVertexPositions{};
+        bool supportsTiledRaster{};
     };
 
-    inline RasterPositionInput InspectRasterShader(ID3DBlob* bytecode) {
+    inline RasterPositionInput InspectRasterShader(ID3DBlob* bytecode, bool* supportsTiles = nullptr) {
         using Input = RasterPositionInput;
         Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
         if (!bytecode || FAILED(D3DReflect(bytecode->GetBufferPointer(), bytecode->GetBufferSize(),
@@ -31,6 +32,14 @@ namespace Mus::Shader {
 
         D3D11_SHADER_DESC shader{};
         if (FAILED(reflection->GetDesc(&shader))) return Input::Incompatible;
+        if (supportsTiles) {
+            D3D11_SHADER_VARIABLE_DESC tile{};
+            UINT x{}, y{}, z{};
+            reflection->GetThreadGroupSize(&x, &y, &z);
+            *supportsTiles = x == 64 && y == 1 && z == 1 &&
+                SUCCEEDED(reflection->GetConstantBufferByName("ConstBuffer")->GetVariableByName("rasterTileEdge")->GetDesc(&tile)) &&
+                tile.StartOffset == 52 && tile.Size == sizeof(UINT) && (tile.uFlags & D3D_SVF_USED);
+        }
         for (UINT i = 0; i < shader.BoundResources; ++i) {
             D3D11_SHADER_INPUT_BIND_DESC binding{};
             if (FAILED(reflection->GetResourceBindingDesc(i, &binding))) return Input::Incompatible;
@@ -52,10 +61,11 @@ namespace Mus::Shader {
     }
 
     inline bool ReadRasterShaderInfo(ID3DBlob* bytecode, RasterShaderInfo& info) {
-        const auto input = InspectRasterShader(bytecode);
+        bool supportsTiles = false;
+        const auto input = InspectRasterShader(bytecode, &supportsTiles);
         if (input == RasterPositionInput::Incompatible) return false;
         info = {XXH3_64bits(bytecode->GetBufferPointer(), bytecode->GetBufferSize()),
-                input == RasterPositionInput::Required};
+                input == RasterPositionInput::Required, supportsTiles};
         return true;
     }
 }

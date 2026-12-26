@@ -37,6 +37,7 @@ static std::uint64_t TestRasterPositionInput(const char* declaration, const char
     const bool valid = Mus::Shader::ReadRasterShaderInfo(bytecode.Get(), info);
     Check(valid == (expected != Mus::Shader::RasterPositionInput::Incompatible), declaration);
     if (valid) {
+        Check(!info.supportsTiledRaster, declaration);
         Check(info.usesVertexPositions == (expected == Mus::Shader::RasterPositionInput::Required), declaration);
         Check(info.bytecodeHash == XXH3_64bits(bytecode->GetBufferPointer(), bytecode->GetBufferSize()), declaration);
     }
@@ -117,6 +118,9 @@ int main(){
     if(FAILED(hr)&&error)std::cerr<<static_cast<const char*>(error->GetBufferPointer());HR(hr);
     using PositionInput = Mus::Shader::RasterPositionInput;
     Check(Mus::Shader::InspectRasterShader(code.Get()) == PositionInput::Unused, "shipped shader needs positions");
+    Mus::Shader::RasterShaderInfo rasterInfo;
+    Check(Mus::Shader::ReadRasterShaderInfo(code.Get(),rasterInfo) && rasterInfo.supportsTiledRaster,
+          "missing tile dispatch capability");
     const auto first = TestRasterPositionInput("", "0u", PositionInput::Unused);
     const auto second = TestRasterPositionInput("", "1u", PositionInput::Unused);
     Check(first != second, "different raster programs without t0 shared a bytecode identity");
@@ -229,8 +233,11 @@ int main(){
                 }
                 for(const auto& chunk:chunks){
                     constants[2]=chunk.indicesStart;constants[3]=chunk.indicesEnd;constants[12]=chunk.parallelRaster;
+                    const unsigned edge=trial && !chunk.parallelRaster && width%8==0 && height%8==0 ?
+                        (trial%2 ? 4u : 8u) : 1u;
+                    constants[13]=edge==1 ? 0 : edge;
                     context->UpdateSubresource(constant.Get(),0,nullptr,constants.data(),0,0);
-                    context->Dispatch(((chunk.indicesEnd-chunk.indicesStart)/3+63)/64,chunk.parallelRaster ? 64 : 1,1);
+                    context->Dispatch(((chunk.indicesEnd-chunk.indicesStart)/3*edge*edge+63)/64,chunk.parallelRaster ? 64 : 1,1);
                 }
                 // Trial zero diagnoses the claim phase. All other trials match
                 // production: no intermediate readback/Map/CPU completion wait.

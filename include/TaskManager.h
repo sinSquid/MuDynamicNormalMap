@@ -181,6 +181,7 @@ namespace Mus {
 
 		typedef std::map<RE::FormID, bSlotbit> UpdateSlotQueue;
         UpdateSlotQueue updateSlotQueue;
+        DeferredRefreshes deferredRefreshes;
         std::unordered_map<RE::FormID, ActorRefresh> refreshTiming;
         struct PendingBufferGroups {
             std::uintptr_t root;
