@@ -133,7 +133,8 @@ struct NormalMapStore {
     std::atomic<std::uint64_t> diskGeneration{0};
     std::recursive_mutex diskIOLock;
     std::mutex diskCacheLock,diskLifecycleLock;
-    DiskWriteQueue<TextureResourcePtr> diskWriter;
+    struct Readback { TextureResourcePtr source; std::uint64_t generation{}; };
+    DiskWriteQueue<Readback> diskWriter;
     std::unordered_map<std::uint64_t,DiskCacheInfo> diskCacheInfoMap;
     std::unordered_map<std::uint64_t,fs::file_time_type> diskAccessTimes;
     std::mutex lock;

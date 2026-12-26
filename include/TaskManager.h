@@ -1,5 +1,6 @@
 #pragma once
 #include "AsyncWork.h"
+#include "ActorRefresh.h"
 #include "Condition.h"
 #include "GeometryRetry.h"
 #include "SceneRefreshQueue.h"
@@ -89,12 +90,14 @@ namespace Mus {
 		using GeometryList = std::vector<RE::BSGeometry*>;
         GeometryList GetAllGeometries(RE::Actor* a_actor);
 
-		bool QUpdateNormalMap(RE::Actor* a_actor, bSlotbit bipedSlot = BipedObjectSlot::kAll, bool requireEnqueue = false);
+		bool QUpdateNormalMap(RE::Actor* a_actor, bSlotbit bipedSlot = BipedObjectSlot::kAll, bool requireEnqueue = false,
+            bool immediate = false);
 
 		bool QUpdateNormalMapImpl(RE::Actor* a_actor, GeometryList a_srcGeometies, bSlotbit bipedSlot,
-            const ConditionManager::Condition& condition);
+            const ConditionManager::Condition& condition, const std::shared_ptr<ActorRefresh::Capture>& capture);
 		void QUpdateNormalMapImpl(RE::FormID a_actorID, std::string a_actorName, GeometryDataPtr a_geoData,
-            UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot, bSlotbit slots);
+            UpdateSet& a_updateSet, RE::NiPointer<RE::NiAVObject> sourceRoot, bSlotbit slots,
+            const std::shared_ptr<ActorRefresh::Capture>& capture);
 
 		void RunManageResource(bool isImminently);
 		bool RemoveNormalMap(RE::Actor* a_actor);
@@ -147,6 +150,7 @@ namespace Mus {
 		FrameTaskQueue delayTasks;
         GeometryRetry geometryRetry;
         RE::FormID lastScanActor = 0;
+        RE::FormID lastWaitingActor = 0;
         RE::FormID lastDistanceActor = 0;
         FrameTaskQueue::ReadyBatch deferredCallbacks;
         bool runningCallbacks = false;
@@ -177,6 +181,7 @@ namespace Mus {
 
 		typedef std::map<RE::FormID, bSlotbit> UpdateSlotQueue;
         UpdateSlotQueue updateSlotQueue;
+        std::unordered_map<RE::FormID, ActorRefresh> refreshTiming;
         struct PendingBufferGroups {
             std::uintptr_t root;
             RE::FormID race;

@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -12,7 +14,9 @@ namespace Mus {
     template<class Resource>
     class DiskWriteQueue {
     public:
-        using Write = std::function<void(std::uint64_t, Resource)>;
+        // A GPU copy in progress returns false. Retain its byte charge and
+        // yield to ready entries instead of waiting inside the renderer lock.
+        using Write = std::function<bool(std::uint64_t, Resource&)>;
         explicit DiskWriteQueue(Write write, std::size_t limit = 8, std::uint64_t bytes = 128ull * 1024 * 1024)
             : write(std::move(write)), limit(limit), byteLimit(bytes) {}
         ~DiskWriteQueue() { Stop(); }
@@ -27,6 +31,7 @@ namespace Mus {
                 if (bytes > byteLimit - activeBytes - (pendingBytes - item.bytes)) return false;
                 pendingBytes = pendingBytes - item.bytes + bytes;
                 item = {hash, std::move(resource), bytes};
+                cv.notify_one();
                 return true;
             }
             if (pending.size() + (active ? 1 : 0) >= limit || bytes > byteLimit - activeBytes - pendingBytes)
@@ -70,7 +75,13 @@ namespace Mus {
             if (worker.joinable()) worker.join();
         }
     private:
-        struct Item { std::uint64_t hash; Resource resource; std::uint64_t bytes; };
+        using Clock = std::chrono::steady_clock;
+        struct Item {
+            std::uint64_t hash;
+            Resource resource;
+            std::uint64_t bytes;
+            Clock::time_point readyAt{};
+        };
         void Run() {
             for (;;) {
                 Item item;
@@ -78,19 +89,36 @@ namespace Mus {
                     std::unique_lock lock(mutex);
                     cv.wait(lock, [this] { return stopped || (!paused && !pending.empty()); });
                     if (stopped) return;
-                    item = std::move(pending.front());
-                    pending.pop_front();
+                    const auto now = Clock::now();
+                    const auto ready = std::find_if(pending.begin(), pending.end(),
+                        [&](const Item& candidate) { return candidate.readyAt <= now; });
+                    if (ready == pending.end()) {
+                        const auto wake = pending.front().readyAt;
+                        cv.wait_until(lock, wake);
+                        continue;
+                    }
+                    item = std::move(*ready);
+                    pending.erase(ready);
                     pendingBytes -= item.bytes;
                     active = true;
                     activeHash = item.hash;
                     activeBytes = item.bytes;
                 }
-                try { write(item.hash, std::move(item.resource)); }
+                bool done = true;
+                try { done = write(item.hash, item.resource); }
                 catch (...) { /* Optional cache failure never kills the writer. */ }
-                // Drop the last worker-owned resource before reporting idle.
-                item.resource = {};
+                if (done) item.resource = {};
                 {
                     std::lock_guard lock(mutex);
+                    if (!done && !paused && !stopped &&
+                        std::none_of(pending.begin(), pending.end(), [&](const Item& other) { return other.hash == item.hash; })) {
+                        item.readyAt = Clock::now() + std::chrono::milliseconds(1);
+                        try {
+                            pending.push_back(std::move(item));
+                            pendingBytes += activeBytes;
+                        } catch (...) { /* Optional cache can drop this retry. */ }
+                    }
+                    item.resource = {};
                     active = false;
                     activeBytes = 0;
                 }

@@ -908,7 +908,8 @@ namespace Mus {
 		return results;
 	}
 
-	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete)
+	ObjectNormalMapUpdater::UpdateResult ObjectNormalMapUpdater::UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data,
+        UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete, const std::function<bool()>& beginGeneration)
 	{
 		const std::string_view _func_ = __func__;
 		UpdateResult results;
@@ -943,6 +944,9 @@ namespace Mus {
             sl.IsSecondGPU(), isImmediately.load());
         const auto generationSignature = BatchGenerationSignature(tuning, true, compression);
         const auto geometryByIdentity = LoadCacheResource(a_actorID, a_data, a_updateSet, mergedTextureGeometries, resourceDatas, results, generationSignature, &gpu.rasterShaderInfo[isSecondGPUEnabled]);
+        // Disk lookup may outlive the captured mesh. Claim the batch immediately
+        // before uploading buffers or returning cached results for installation.
+        if (!beginGeneration()) return {};
 
         // Cached normal maps need no geometry uploads. CPU processing above remains
         // unchanged because it supplies the geometry hashes used by cache lookup.

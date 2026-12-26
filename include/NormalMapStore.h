@@ -23,7 +23,6 @@ namespace Mus{
 		bool GetResource(std::uint64_t a_hash, TextureResourcePtr& a_resource, bool& isDiskCache);
 		void ClearMemory();
 
-		void CreateDiskCache(std::uint64_t a_hash, TextureResourcePtr a_resource);
 		TextureResourcePtr GetDiskCache(std::uint64_t a_hash);
 		void RemoveDiskCache(std::uint64_t a_hash);
 		void ClearDiskCache();
@@ -42,7 +41,18 @@ namespace Mus{
         static std::uint64_t EstimateDiskWriteBytes(const TextureResourcePtr& resource);
         std::mutex diskLifecycleLock;
         std::atomic<std::uint64_t> diskGeneration{0}; // Invalidates preparation across clear/init.
-        DiskWriteQueue<TextureResourcePtr> diskWriter;
+        struct Readback {
+            TextureResourcePtr source;
+            std::vector<std::uint64_t> componentHashes;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+            Microsoft::WRL::ComPtr<ID3D11Query> ready;
+            std::chrono::steady_clock::time_point started{};
+            std::uint64_t generation{};
+        };
+        DiskWriteQueue<Readback> diskWriter;
+        bool AdvanceReadback(std::uint64_t hash, Readback& item);
+        bool CreateDiskCache(std::uint64_t hash, const Readback& item);
 		const std::string diskCacheExtension = ".mdncache";
 		std::clock_t lastTickTime = 0;
 

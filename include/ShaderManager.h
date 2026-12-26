@@ -139,8 +139,9 @@ namespace Mus {
 		class MapGuard {
         public:
             MapGuard() = delete;
-            MapGuard(ID3D11DeviceContext* a_context, ID3D11Resource* a_resource, UINT a_mipLevel, D3D11_MAP a_mapType, bool a_needLock = true)
-                : context(a_context), resource(a_resource), mipLevel(a_mipLevel), mapType(a_mapType), needLock(a_needLock) { Map(); }
+            MapGuard(ID3D11DeviceContext* a_context, ID3D11Resource* a_resource, UINT a_mipLevel, D3D11_MAP a_mapType,
+                bool a_needLock = true, UINT flags = 0)
+                : context(a_context), resource(a_resource), mipLevel(a_mipLevel), mapType(a_mapType), needLock(a_needLock) { Map(flags); }
             ~MapGuard() { Unmap(); }
 
             MapGuard(const MapGuard&) = delete;
@@ -170,16 +171,16 @@ namespace Mus {
             D3D11_MAPPED_SUBRESOURCE mapped;
             bool success = false;
             HRESULT hr;
-            void Map() {
+            void Map(UINT flags) {
                 if (!context || !resource)
                     return;
                 if (needLock) {
                     ShaderLocker sl(context);
                     ShaderLockGuard slg(sl);
-                    hr = context->Map(resource, mipLevel, mapType, 0, &mapped);
+                    hr = context->Map(resource, mipLevel, mapType, flags, &mapped);
                 } 
 				else
-                    hr = context->Map(resource, mipLevel, mapType, 0, &mapped);
+                    hr = context->Map(resource, mipLevel, mapType, flags, &mapped);
 
 				if (FAILED(hr)) {
                     success = false;

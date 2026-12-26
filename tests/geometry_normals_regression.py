@@ -92,7 +92,14 @@ int main(){
         geometry.uvs={{0,0},{uvSign,0},{0,1}};
         // The second triangle has zero area and shares two valid vertices.
         geometry.indices={0,1,2,0,0,1};
+#ifdef STABLE_FACES
+        geometry.vertexToFaceMap.Build(3,geometry.indices);
+        const auto adjacent=geometry.vertexToFaceMap[0];
+        Check(adjacent.size()==3 && adjacent[0]==0 && adjacent[1]==1 && adjacent[2]==1,
+              "face order or repeated triangle corners lost");
+#else
         geometry.vertexToFaceMap={{0,1},{0,1},{0}};
+#endif
 #ifdef IMPLICIT_SELF
         geometry.weldedVertices.resize(3);
 #else
@@ -130,4 +137,6 @@ int main(){
 mode = '#define DEFER_FACE_TANGENTS\n' if 'CreateFaceData(bool' in code else ''
 if 'GetWeldedGroup' in weld:
     mode += '#define IMPLICIT_SELF\n'
+if 'VertexFaces vertexToFaceMap' in faces:
+    mode += '#define STABLE_FACES\n' + input_text('include/VertexFaces.h') + '\nusing Mus::VertexFaces;\n'
 Path(sys.argv[1]).write_text(mode+prefix.replace('WELD_AND_FACE_STORAGE',weld+faces)+code+suffix,encoding='utf-8')

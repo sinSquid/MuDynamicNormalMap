@@ -18,6 +18,10 @@ namespace Mus {
     // Keep their synchronization and actor state independently owned.
     class ActorWorkState {
     public:
+        std::size_t Count() const {
+            std::lock_guard lock(mutex);
+            return actors.size();
+        }
         bool Any() const {
             std::lock_guard lock(mutex);
             return !actors.empty();

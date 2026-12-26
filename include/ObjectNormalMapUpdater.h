@@ -78,7 +78,8 @@ namespace Mus {
 		};
 		typedef std::vector<NormalMapResult> UpdateResult;
 		UpdateResult UpdateObjectNormalMap(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete);
-		UpdateResult UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet, std::unordered_set<std::string>& incomplete);
+		UpdateResult UpdateObjectNormalMapGPU(RE::FormID a_actorID, GeometryDataPtr a_data, UpdateSet& a_updateSet,
+            std::unordered_set<std::string>& incomplete, const std::function<bool()>& beginGeneration);
 
 	protected:
 		void onEvent(const FrameEvent& e) override;

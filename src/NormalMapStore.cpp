@@ -3,14 +3,15 @@
 
 namespace Mus {
     NormalMapStore::NormalMapStore()
-        : diskWriter([this](std::uint64_t hash, TextureResourcePtr resource) {
+        : diskWriter([this](std::uint64_t hash, Readback& item) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             try {
-                CreateDiskCache(hash, std::move(resource));
+                if (!AdvanceReadback(hash, item)) return false;
                 CheckDiskCacheCapacity();
             } catch (const std::exception& e) {
                 logger::error("Optional disk cache write failed {:x}: {}", hash, e.what());
             }
+            return true;
         }) {
         // Persistent files must be counted even before the first cache lookup/write.
         try { Init(); }
@@ -85,7 +86,7 @@ namespace Mus {
         std::lock_guard lifecycle(diskLifecycleLock);
         diskGeneration.fetch_add(1, std::memory_order_acq_rel);
         diskWriter.PauseAndDiscard();
-        struct ResumeWriter { DiskWriteQueue<TextureResourcePtr>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
+        struct ResumeWriter { DiskWriteQueue<Readback>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
         std::lock_guard ioLock(diskIOLock);
 		baseFolder = "";
         {
@@ -130,7 +131,10 @@ namespace Mus {
                 snapshot->normalmapTexture2D = a_resource->normalmapTexture2D;
                 snapshot->normalmapShaderResourceView = a_resource->normalmapShaderResourceView;
                 const auto bytes = EstimateDiskWriteBytes(snapshot);
-                diskWriter.Submit(a_hash, std::move(snapshot), bytes);
+                Readback item;
+                item.source = std::move(snapshot);
+                item.generation = diskGeneration.load(std::memory_order_acquire);
+                diskWriter.Submit(a_hash, std::move(item), bytes);
             } catch (const std::exception& e) {
                 // Disk cache is optional: the valid RAM/GPU result must still apply.
                 logger::error("Disk cache enqueue failed {:x}: {}", a_hash, e.what());
@@ -176,54 +180,70 @@ namespace Mus {
 		return a_resource ? true : false;
 	}
 
-	void NormalMapStore::CreateDiskCache(std::uint64_t a_hash, TextureResourcePtr a_resource)
-	{
-        const auto generation = diskGeneration.load(std::memory_order_acquire);
-		if (!a_resource || !ValidateComponents(a_hash, a_resource->componentHashes) ||
-            !a_resource->normalmapTexture2D || !a_resource->normalmapShaderResourceView)
-			return;
+    bool NormalMapStore::AdvanceReadback(std::uint64_t hash, Readback& item)
+    {
+        using Clock = std::chrono::steady_clock;
+        auto* device = Shader::ShaderManager::GetSingleton().GetDevice();
+        auto* context = Shader::ShaderManager::GetSingleton().GetContext();
+        if (!device || !context || item.generation != diskGeneration.load(std::memory_order_acquire) ||
+            !Config::GetSingleton().GetDiskCache()) return true;
 
-		auto device = Shader::ShaderManager::GetSingleton().GetDevice();
-		auto context = Shader::ShaderManager::GetSingleton().GetContext();
-        if (!device || !context) return;
+        Shader::ShaderLocker locker(context);
+        if (!item.ready) {
+            const auto& source = item.source;
+            if (!source || !source->normalmapTexture2D || !source->normalmapShaderResourceView ||
+                !ValidateComponents(hash, source->componentHashes)) return true;
+            D3D11_TEXTURE2D_DESC desc{};
+            source->normalmapTexture2D->GetDesc(&desc);
+            if (!desc.MipLevels || desc.MipLevels > 15 || desc.ArraySize != 1 ||
+                !desc.Width || desc.Width > 16384 || !desc.Height || desc.Height > 16384 ||
+                (desc.Format != DXGI_FORMAT_BC1_UNORM && desc.Format != DXGI_FORMAT_BC3_UNORM &&
+                 desc.Format != DXGI_FORMAT_BC7_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM))
+                return true;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            const D3D11_QUERY_DESC queryDesc{D3D11_QUERY_EVENT, 0};
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &item.staging)) ||
+                FAILED(device->CreateQuery(&queryDesc, &item.ready))) return true;
+            item.componentHashes = source->componentHashes;
+            source->normalmapShaderResourceView->GetDesc(&item.view);
+            item.started = Clock::now();
+            {
+                Shader::ShaderLockGuard guard(locker);
+                context->CopyResource(item.staging.Get(), source->normalmapTexture2D.Get());
+                context->End(item.ready.Get());
+            }
+            // Transfer the queue's texture budget to staging once D3D owns the copy.
+            item.source.reset();
+            return false;
+        }
 
-		DiskCacheInfo info;
-        info.componentHashes = a_resource->componentHashes;
+        // Present submits the copy. Optional disk writes expire if rendering stops.
+        if (Clock::now() - item.started > std::chrono::seconds(2)) return true;
+        {
+            Shader::ShaderLockGuard guard(locker);
+            const auto status = context->GetData(item.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (status != S_OK) return status != S_FALSE;
+        }
+        return CreateDiskCache(hash, item);
+    }
 
-		Microsoft::WRL::ComPtr<ID3D11Texture2D> cacheTexture;
-		a_resource->normalmapTexture2D->GetDesc(&info.texDesc);
-        a_resource->normalmapShaderResourceView->GetDesc(&info.srvDesc);
-        // Cache textures are sampled only; do not persist generation UAV flags.
+    // False is reserved for a transient GPU stall; other failures discard this optional write.
+    bool NormalMapStore::CreateDiskCache(std::uint64_t a_hash, const Readback& item)
+    {
+        const auto generation = item.generation;
+        auto* context = Shader::ShaderManager::GetSingleton().GetContext();
+        if (!context) return true;
+        DiskCacheInfo info;
+        info.componentHashes = item.componentHashes;
+        item.staging->GetDesc(&info.texDesc);
+        info.srvDesc = item.view;
         info.texDesc.Usage = D3D11_USAGE_DEFAULT;
         info.texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        info.texDesc.CPUAccessFlags = 0;
-        info.texDesc.MiscFlags = 0;
-        D3D11_TEXTURE2D_DESC desc = info.texDesc;
-		desc.Usage = D3D11_USAGE_STAGING;
-		desc.BindFlags = 0;
-		desc.MiscFlags = 0;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-		info.mipLevels = info.texDesc.MipLevels;
-        // Row pitches are populated from Map below; shape/format are checked there.
-        if (info.mipLevels == 0 || info.mipLevels > 15 || desc.ArraySize != 1 ||
-            desc.Width == 0 || desc.Height == 0 || desc.Width > 16384 || desc.Height > 16384 ||
-            (desc.Format != DXGI_FORMAT_BC1_UNORM && desc.Format != DXGI_FORMAT_BC3_UNORM &&
-             desc.Format != DXGI_FORMAT_BC7_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM))
-            return;
-		
-		auto hr = device->CreateTexture2D(&desc, nullptr, &cacheTexture);
-		if (FAILED(hr))
-		{
-			logger::error("Failed to create disk cache {:x}", a_hash);
-			return;
-		}
-
-        {
-			Shader::ShaderLocker sl(context);
-            Shader::ShaderLockGuard slg(sl);
-            context->CopyResource(cacheTexture.Get(), a_resource->normalmapTexture2D.Get());
-        }
+        info.texDesc.CPUAccessFlags = info.texDesc.MiscFlags = 0;
+        const auto& desc = info.texDesc;
+        info.mipLevels = desc.MipLevels;
 
         struct PreparedMip {
             std::uint64_t originalSize;
@@ -239,16 +259,17 @@ namespace Mus {
             int inputSize = 0;
             std::unique_ptr<char[]> buffer;
             {
-                Shader::MapGuard mg(context, cacheTexture.Get(), mipLevel, D3D11_MAP_READ);
+                Shader::MapGuard mg(context, item.staging.Get(), mipLevel, D3D11_MAP_READ, true, D3D11_MAP_FLAG_DO_NOT_WAIT);
                 if (!mg.IsValid()) {
+                    if (mg.GetHR() == DXGI_ERROR_WAS_STILL_DRAWING) return false;
                     logger::error("Failed to map copy texture : {}", mg.GetHR());
-                    return;
+                    return true;
                 }
                 rowPitch = mg.GetRowPitch();
                 const auto rows = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? height : (height + 3) / 4;
                 const auto byteSize = static_cast<std::uint64_t>(rowPitch) * rows;
                 constexpr std::uint64_t maxBytes = 512ull * 1024 * 1024;
-                if (!byteSize || byteSize > maxBytes - decodedBytes) return;
+                if (!byteSize || byteSize > maxBytes - decodedBytes) return true;
                 decodedBytes += byteSize;
                 inputSize = static_cast<int>(byteSize);
                 buffer = std::make_unique_for_overwrite<char[]>(inputSize);
@@ -258,23 +279,23 @@ namespace Mus {
             const int maxSize = LZ4_compressBound(inputSize);
             auto compressed = std::make_unique_for_overwrite<char[]>(maxSize);
             const int compressedSize = LZ4_compress_default(buffer.get(), compressed.get(), inputSize, maxSize);
-            if (compressedSize <= 0) return;
+            if (compressedSize <= 0) return true;
             info.rowPitch.push_back(rowPitch);
             prepared.push_back({static_cast<std::uint64_t>(inputSize), static_cast<std::uint64_t>(compressedSize),
                                 std::move(compressed)});
         }
-        if (!ValidateDiskCacheInfo(info)) return;
+        if (!ValidateDiskCacheInfo(info)) return true;
 
         // GPU readback and compression do not exclude cache readers. Commit
         // only if no clear/reinitialization invalidated this prepared generation.
         std::lock_guard ioLock(diskIOLock);
         if (generation != diskGeneration.load(std::memory_order_acquire) ||
-            !Config::GetSingleton().GetDiskCache()) return;
+            !Config::GetSingleton().GetDiskCache()) return true;
         RemoveDiskCache(a_hash);
         for (std::int32_t mip = -1; mip < 15; ++mip) {
             std::error_code ec;
             if (std::filesystem::exists(GetCacheFileName(a_hash, mip), ec) || ec)
-                return;
+                return true;
         }
         struct PendingFiles {
             NormalMapStore* owner;
@@ -307,7 +328,7 @@ namespace Mus {
 			std::ofstream ofs(filePath, std::ios::binary);
 			if (!ofs) {
 				logger::error("Unable to write {} file {:x}", filePath.string(), a_hash);
-				return;
+				return true;
 			}
 			ofs.exceptions(std::ios::failbit | std::ios::badbit);
 			try {
@@ -320,11 +341,11 @@ namespace Mus {
 			}
 			catch (...) {
 				logger::error("Unable to write {} file {:x}", filePath.string(), a_hash);
-				return;
+				return true;
 			}
 		}
         if (!ValidateDiskCacheInfo(info))
-            return;
+            return true;
         if (!Config::GetSingleton().GetClearDiskCache()) {
 
 		std::filesystem::path infoPath = GetCacheFileName(a_hash, -1);
@@ -332,7 +353,7 @@ namespace Mus {
         std::ofstream ofs(infoPath, std::ios::binary);
 		if (!ofs) {
 			logger::error("Unable to write {} file {:x}", infoPath.string(), a_hash);
-			return;
+			return true;
 		}
 		ofs.exceptions(std::ios::failbit | std::ios::badbit);
 		try {
@@ -367,7 +388,7 @@ namespace Mus {
 		}
 		catch (...) {
 			logger::error("Unable to write {} file {:x}", infoPath.string(), a_hash);
-			return;
+			return true;
 		}
         }
         {
@@ -380,6 +401,7 @@ namespace Mus {
         } catch (const std::exception& e) {
             logger::error("Unable to create disk cache {:x}: {}", a_hash, e.what());
         }
+        return true;
     }
     std::uint64_t NormalMapStore::MipByteSize(const DiskCacheInfo& info, std::uint32_t mip)
     {
@@ -652,7 +674,7 @@ namespace Mus {
         const bool clearFiles = Config::GetSingleton().GetClearDiskCache();
         if (clearFiles) diskGeneration.fetch_add(1, std::memory_order_acq_rel);
         diskWriter.PauseAndDiscard();
-        struct ResumeWriter { DiskWriteQueue<TextureResourcePtr>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
+        struct ResumeWriter { DiskWriteQueue<Readback>& writer; ~ResumeWriter() { writer.Resume(); } } resume{diskWriter};
         std::lock_guard ioLock(diskIOLock);
 		if (!clearFiles)
             return;

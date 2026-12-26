@@ -239,44 +239,26 @@ namespace Mus {
         if (Config::GetSingleton().GetGeometryDataTime())
             PerformanceLog(std::string(__func__) + "::" + std::to_string(triCount), false, false);
 
-        // create vertex to face map and edge map
-        vertexToFaceMap.clear();
-        vertexToFaceMap.resize(vertCount);
+        vertexToFaceMap.Build(vertCount, indices);
         // Boundary welding only connects vertices from different geometries.
         const bool needBoundary = geometries.size() != 1 || geometries.front().objInfo.vertexStart != 0 ||
             geometries.front().objInfo.vertexEnd != vertCount;
-        std::vector<std::uint64_t> edges(needBoundary ? indices.size() : 0);
-        {
+        std::vector<std::uint64_t> edges;
+        if (needBoundary) {
+            edges.resize(indices.size());
             tp->Execute([&] {
-                tbb::parallel_for(
-                    tbb::blocked_range<std::size_t>(0, triCount),
-                    [&](const tbb::blocked_range<std::size_t>& r) {
-                        for (std::size_t i = r.begin(); i != r.end(); ++i)
-                        {
-                            const std::size_t offset = i * 3;
-                            const std::uint32_t i0 = indices[offset + 0];
-                            const std::uint32_t i1 = indices[offset + 1];
-                            const std::uint32_t i2 = indices[offset + 2];
-                            if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
-                                break;
-                            if (needBoundary) {
-                                edges[offset + 0] = UndirectedEdgeKey(i0, i1);
-                                edges[offset + 1] = UndirectedEdgeKey(i1, i2);
-                                edges[offset + 2] = UndirectedEdgeKey(i0, i2);
-                            }
-                            vertexToFaceMap[i0].push_back(i);
-                            vertexToFaceMap[i1].push_back(i);
-                            vertexToFaceMap[i2].push_back(i);
-                        }
-                    },
-                    tbb::auto_partitioner()
-                );
+                tbb::parallel_for(tbb::blocked_range<std::size_t>(0, triCount), [&](const auto& range) {
+                    for (auto i = range.begin(); i != range.end(); ++i) {
+                        const auto offset = i * 3;
+                        const auto a = indices[offset], b = indices[offset + 1], c = indices[offset + 2];
+                        edges[offset] = UndirectedEdgeKey(a, b);
+                        edges[offset + 1] = UndirectedEdgeKey(b, c);
+                        edges[offset + 2] = UndirectedEdgeKey(a, c);
+                    }
+                });
+                tbb::parallel_sort(edges);
             });
         }
-
-        // create boundary map
-        if (needBoundary)
-            tp->Execute([&] { tbb::parallel_sort(edges); });
         std::vector<std::uint8_t> isBoundaryVert(needBoundary ? vertCount : 0);
         std::size_t i = 0;
         while (i < edges.size())
@@ -908,40 +890,13 @@ namespace Mus {
             }
         };
 
-        auto createVertexToFaceMap = [&](){
-            vertexToFaceMap.clear();
-            const std::size_t vertCount = vertices.size();
-            vertexToFaceMap.resize(vertCount);
-            const std::size_t triCount = indices.size() / 3;
-            tp->Execute([&] {
-                tbb::parallel_for(
-                    tbb::blocked_range<std::size_t>(0, triCount),
-                    [&](const tbb::blocked_range<std::size_t>& r) {
-                        for (std::size_t i = r.begin(); i != r.end(); ++i)
-                        {
-                            const std::size_t offset = i * 3;
-                            const std::uint32_t i0 = indices[offset + 0];
-                            const std::uint32_t i1 = indices[offset + 1];
-                            const std::uint32_t i2 = indices[offset + 2];
-                            if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
-                                continue;
-                            vertexToFaceMap[i0].push_back(i);
-                            vertexToFaceMap[i1].push_back(i);
-                            vertexToFaceMap[i2].push_back(i);
-                        }
-                    },
-                    tbb::auto_partitioner()
-                );
-            });
-        };
-
         for (std::uint32_t i = 1; i <= a_subCount; i++)
         {
             const std::string subID = std::to_string(vertices.size());
             if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + subID + "::" + std::to_string(i), false, false);
             doSubdivision();
-            createVertexToFaceMap();
+            vertexToFaceMap.Build(vertices.size(), indices);
             if (Config::GetSingleton().GetGeometryDataTime())
                 PerformanceLog(std::string(__func__) + "::" + subID + "::" + std::to_string(i), true, false);
             VertexSmooth(a_strength, a_smoothCount);

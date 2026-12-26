@@ -1,5 +1,6 @@
 #pragma once
 #include "TextureMergeOrder.h"
+#include "VertexFaces.h"
 
 namespace Mus {
     class GeometryData {
@@ -228,7 +229,7 @@ namespace Mus {
         }
 
         std::vector<DirectX::XMFLOAT3> faceNormals;
-        std::vector<tbb::concurrent_vector<std::uint32_t>> vertexToFaceMap;
+        VertexFaces vertexToFaceMap;
 
         struct FaceTangent {
             DirectX::XMFLOAT3 tangent;

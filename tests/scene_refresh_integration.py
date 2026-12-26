@@ -56,6 +56,7 @@ struct TaskManager {
     std::atomic<bool> sceneRefreshTracking{false};
     SceneRefreshQueue sceneRefresh;
     std::map<RE::FormID,bSlotbit> updateSlotQueue;
+    std::map<RE::FormID,int> refreshTiming;
     std::map<RE::FormID,int> pendingBufferGroups, actorRestores, inputRetries;
     RE::FormID restoreCursor=0;
     std::optional<RE::FormID> priorityQueuedActor;
